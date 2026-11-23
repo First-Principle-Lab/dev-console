@@ -78,6 +78,11 @@ pub fn library_view(state: &Library, cx: &mut Cx<Library>) -> El {
             .map(|output| dialogs::output(state, output, &look)),
         state.pending_close.then(|| dialogs::unsaved(&look)),
         state
+            .usage
+            .pending_reset
+            .is_some()
+            .then(|| dialogs::reset_credit(&look)),
+        state
             .import
             .as_ref()
             .map(|panel| import::view(panel, &look, &kit)),

@@ -1,4 +1,6 @@
-use dev_console_core::cliproxy::{CliproxyLimits, CliproxyUsageResponse};
+use dev_console_core::cliproxy::{
+    CliproxyLimits, CliproxyUsageResponse, ResetCreditOutcome, ResetCreditResult, ResetCredits,
+};
 use dev_console_core::error::AppResult;
 use dev_console_core::models::{Kind, WindowIntent};
 use dev_console_core::services::AppEvent;
@@ -14,7 +16,15 @@ fn fake_sources() -> Sources {
     fn limits() -> CliproxyLimits {
         dev_console_ui_tests::usage_fixture().limits_snapshot()
     }
-    Sources { local, limits }
+    Sources {
+        local,
+        limits,
+        redeem: no_redeem,
+    }
+}
+
+fn no_redeem(_: &str) -> AppResult<ResetCreditResult> {
+    panic!("a test that never confirms a reset spent a credit")
 }
 
 #[test]
@@ -217,7 +227,11 @@ fn refresh_on_the_limits_tab_reads_only_limits() {
     let profile = Profile::new("usage-limits-only");
     let mut stage = profile.library();
     stage.apply(|s| {
-        s.usage_sources = Sources { local, limits };
+        s.usage_sources = Sources {
+            local,
+            limits,
+            redeem: no_redeem,
+        };
         s.usage.data = Some(dev_console_ui_tests::usage_fixture());
         s.open_usage();
         s.usage.metric = 2;
@@ -250,4 +264,76 @@ fn refresh_on_the_limits_tab_reads_only_limits() {
     assert!(stage.press("usage-refresh"));
     assert_eq!(LOCAL.load(Ordering::SeqCst), 1);
     assert_eq!(ONLINE.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn banked_reset_credits_are_spent_only_after_confirmation() {
+    use std::sync::Mutex;
+    static REDEEMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn with_credits() -> CliproxyUsageResponse {
+        let mut data = dev_console_ui_tests::usage_fixture();
+        data.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
+            available_count: 2,
+            next_credit_id: Some("synthetic-credit".into()),
+            next_expires_at: None,
+        });
+        data
+    }
+    fn local(_: Option<String>, _: Option<String>) -> AppResult<CliproxyUsageResponse> {
+        Ok(with_credits())
+    }
+    fn limits() -> CliproxyLimits {
+        with_credits().limits_snapshot()
+    }
+    fn redeem(credit_id: &str) -> AppResult<ResetCreditResult> {
+        REDEEMED.lock().unwrap().push(credit_id.to_string());
+        Ok(ResetCreditResult {
+            outcome: ResetCreditOutcome::NothingToReset,
+            warning: None,
+        })
+    }
+    let profile = Profile::new("usage-reset-credits");
+    let mut stage = profile.library();
+    stage.apply(|s| {
+        s.usage_sources = Sources {
+            local,
+            limits,
+            redeem,
+        };
+        s.usage.data = Some(with_credits());
+        s.open_usage();
+    });
+    assert!(stage.press("usage-metric-2"));
+    assert!(stage.has("usage-reset-credits"));
+    assert!(stage.shows("2 reset credits banked"));
+    assert!(stage.press("usage-use-reset"));
+    assert!(stage.has("reset-dialog"));
+    assert!(stage.press("cancel-reset"));
+    assert!(!stage.has("reset-dialog"));
+    assert!(REDEEMED.lock().unwrap().is_empty());
+    assert!(stage.press("usage-use-reset"));
+    assert!(stage.press("confirm-reset"));
+    assert!(!stage.has("reset-dialog"));
+    assert_eq!(*REDEEMED.lock().unwrap(), ["synthetic-credit"]);
+    // The backend's answer is what the dashboard reports, not an assumed success.
+    assert!(stage.shows("Nothing to reset right now."));
+}
+
+#[test]
+fn an_account_without_credits_says_so_and_offers_no_reset() {
+    let profile = Profile::new("usage-no-credits");
+    let mut stage = profile.library();
+    stage.apply(|s| {
+        let mut data = dev_console_ui_tests::usage_fixture();
+        data.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
+            available_count: 0,
+            next_credit_id: None,
+            next_expires_at: None,
+        });
+        s.usage.data = Some(data);
+        s.open_usage();
+        s.usage.metric = 2;
+    });
+    assert!(stage.shows("No reset credits banked"));
+    assert!(!stage.has("usage-use-reset"));
 }

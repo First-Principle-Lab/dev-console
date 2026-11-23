@@ -21,6 +21,9 @@ const SCENES: &[&str] = &[
     "usage-cost",
     "usage-tokens",
     "usage-limits",
+    "usage-limits-live",
+    "usage-credits",
+    "usage-credits-dialog",
     "library",
     "library-empty",
     "library-filter",
@@ -70,6 +73,8 @@ fn main() {
         .unwrap_or_else(|| if finder { "680x420" } else { "1040x700" }.into());
     let appearance = args.get(3).cloned().unwrap_or_else(|| "dark".into());
 
+    // The live scene reads the owner's real proxy files, which the test profile's HOME hides.
+    let real_home = std::env::var_os("HOME");
     let profile = Profile::new("capture");
     if let Some(palette) = args.get(4) {
         profile.fixture.set_theme(palette);
@@ -126,6 +131,41 @@ fn main() {
         state.set_width(width);
     }
     match scene.as_str() {
+        "usage-limits-live" => {
+            // The signed-in account's real limits and reset credits, read once, with no redeem.
+            state.usage.open = true;
+            state.usage.metric = 2;
+            let mut data = dev_console_ui_tests::usage_fixture();
+            let profile_home = std::env::var_os("HOME");
+            if let Some(home) = &real_home {
+                std::env::set_var("HOME", home);
+            }
+            data.apply_limits(dev_console_core::cliproxy::cliproxy_limits());
+            if let Some(home) = profile_home {
+                std::env::set_var("HOME", home);
+            }
+            state.usage.data = Some(data);
+        }
+        "usage-credits" | "usage-credits-dialog" => {
+            state.usage.open = true;
+            state.usage.metric = 2;
+            let mut data = dev_console_ui_tests::usage_fixture();
+            if let Some(limits) = &mut data.limits {
+                limits.reset_credits = Some(dev_console_core::cliproxy::ResetCredits {
+                    available_count: 2,
+                    next_credit_id: Some("synthetic-credit".into()),
+                    next_expires_at: Some(
+                        (time::OffsetDateTime::now_utc() + time::Duration::days(12))
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .unwrap(),
+                    ),
+                });
+            }
+            state.usage.data = Some(data);
+            if scene == "usage-credits-dialog" {
+                state.request_reset_credit();
+            }
+        }
         "usage-cost" | "usage-tokens" | "usage-limits" => {
             state.usage.open = true;
             state.usage.days = 7;

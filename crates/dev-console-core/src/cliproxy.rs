@@ -1,11 +1,12 @@
-//! Codex usage for the CLI Proxy tab (read-only).
+//! Codex usage for the CLI Proxy tab (read-only history, plus one explicit account action).
 //!
 //! Two data sources, both local-first:
 //!
 //!   1. the ChatGPT/Codex backend (`https://chatgpt.com/backend-api/wham/usage`), called with the
 //!      OAuth access token CLIProxyAPI already stores under `~/.cli-proxy-api/codex-*.json` - the
 //!      same upstream T3 Code reads rate limits from, and the same credentials the user's proxy
-//!      routes through;
+//!      routes through. The account's banked reset credits, and their expiries, come from
+//!      `/wham/rate-limit-reset-credits`, read the way T3 Code reads them;
 //!   2. the Codex CLI's own session transcripts (`~/.codex/sessions/**/*.jsonl`), whose
 //!      `token_usage_record` events carry per-response token counts. These feed the cost and token
 //!      graphs; prices are applied on the frontend so the estimate stays inspectable. Only
@@ -13,7 +14,16 @@
 //!      Codex's own login is not proxy usage. Transcripts do not say which proxy account served
 //!      them, so this is the proxy's usage on this machine, not one account's.
 //!
-//! Nothing here logs, prints or stores the access token: it is sent to curl over stdin, never in process arguments.
+//! `redeem_reset_credit` is the one write: it spends one listed reset credit, after the UI has
+//! asked for confirmation, with the same request id T3 Code would send for that credit. The
+//! backend decides whether a reset happened. Like T3 Code, it then clears the proxy's cooldown for
+//! the account through CLIProxyAPI's management API (`reset-quota`), so the proxy routes to it
+//! again at once. That needs the proxy's management key, which lives in the system keyring
+//! (`dev-console cliproxy set-management-key`); without it the reset still happens, and the
+//! result says the cooldown was left alone.
+//!
+//! Nothing here logs, prints or stores the access token or the management key: both are sent to
+//! curl over stdin, never in process arguments.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -28,6 +38,16 @@ use time::OffsetDateTime;
 use crate::error::{AppError, AppResult};
 
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const RESET_CREDITS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
+const RESET_CREDITS_CONSUME_URL: &str =
+    "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
+/// T3 Code's UUIDv5 namespace for redeem request ids. The id is derived from the account and the
+/// credit, so a retry, or the same credit pressed in T3 Code, is deduplicated by the backend.
+const CREDIT_REDEEM_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
+    0x6f, 0x1c, 0x2a, 0x9e, 0x2d, 0x4b, 0x4c, 0x1e, 0x9a, 0x7f, 0x3b, 0x8d, 0x5e, 0x0c, 0x1a, 0x42,
+]);
+/// CLIProxyAPI's management API at the proxy's default local address.
+const MANAGEMENT_URL: &str = "http://127.0.0.1:8317/v0/management";
 const FIVE_HOURS_MINS: i64 = 5 * 60;
 const WEEK_MINS: i64 = 7 * 24 * 60;
 const MONTH_MINS: i64 = 30 * 24 * 60;
@@ -101,8 +121,40 @@ pub struct LimitWindow {
 #[serde(rename_all = "camelCase")]
 pub struct ResetCredits {
     pub available_count: u64,
+    /// The credit a reset spends: the one that expires soonest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_credit_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_expires_at: Option<String>,
+}
+
+/// What the backend did when the account spent a reset credit. The wire codes are snake_case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResetCreditOutcome {
+    Reset,
+    NothingToReset,
+    NoCredit,
+    AlreadyRedeemed,
+}
+
+impl ResetCreditOutcome {
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "reset" => Some(Self::Reset),
+            "nothing_to_reset" => Some(Self::NothingToReset),
+            "no_credit" => Some(Self::NoCredit),
+            "already_redeemed" => Some(Self::AlreadyRedeemed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetCreditResult {
+    pub outcome: ResetCreditOutcome,
+    /// Set when the credit was spent but the proxy's cooldown for the account was not cleared.
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +207,8 @@ fn kind_for_duration(mins: i64) -> (&'static str, &'static str) {
 }
 
 struct CodexAuth {
+    /// The auth file's name, which CLIProxyAPI uses as the account id.
+    id: String,
     access_token: String,
     account_id: Option<String>,
     email: Option<String>,
@@ -194,6 +248,11 @@ fn read_codex_auth() -> AppResult<CodexAuth> {
             continue;
         }
         return Ok(CodexAuth {
+            id: path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_string(),
             access_token: token.to_string(),
             account_id: value
                 .get("account_id")
@@ -217,56 +276,89 @@ fn read_codex_auth() -> AppResult<CodexAuth> {
 /// GET through curl, returning (status, body). curl is a hard dependency of the
 /// Linux desktop already; adding an HTTP client crate for one call is not.
 fn https_get(url: &str, auth: &CodexAuth) -> AppResult<(u16, String)> {
+    curl(url, &codex_headers(auth), CODEX_CLIENT_HEADERS, None)
+}
+
+/// POST a JSON body through curl. The body carries only a request id and a credit id, so it can be
+/// an argument; the token still travels over stdin.
+fn https_post(url: &str, auth: &CodexAuth, body: &str) -> AppResult<(u16, String)> {
+    curl(url, &codex_headers(auth), CODEX_CLIENT_HEADERS, Some(body))
+}
+
+/// The client headers T3 Code sends to the Codex backend.
+const CODEX_CLIENT_HEADERS: &[&str] = &["OpenAI-Beta: codex-1", "Originator: Codex Desktop"];
+
+fn codex_headers(auth: &CodexAuth) -> Vec<(&'static str, String)> {
+    let mut headers = vec![("Authorization", format!("Bearer {}", auth.access_token))];
+    if let Some(id) = &auth.account_id {
+        headers.push(("Chatgpt-Account-Id", id.clone()));
+    }
+    headers
+}
+
+/// One request through curl. `secret_headers` go through curl's config on private stdin, so
+/// bearer credentials never show in /proc; `headers` are not secret and are plain arguments.
+fn curl(
+    url: &str,
+    secret_headers: &[(&str, String)],
+    headers: &[&str],
+    body: Option<&str>,
+) -> AppResult<(u16, String)> {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    // curl's config is private stdin; never expose bearer credentials through /proc.
     let quote = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
-    if auth.access_token.contains(['\r', '\n'])
-        || auth
-            .account_id
-            .as_ref()
-            .is_some_and(|v| v.contains(['\r', '\n']))
-    {
-        return Err(AppError::Other("invalid credential header".into()));
+    let mut config = String::new();
+    for (name, value) in secret_headers {
+        if value.contains(['\r', '\n']) {
+            return Err(AppError::Other("invalid credential header".into()));
+        }
+        config.push_str(&format!("header = \"{name}: {}\"\n", quote(value)));
     }
-    let mut config = format!(
-        "header = \"Authorization: Bearer {}\"\n",
-        quote(&auth.access_token)
-    );
-    if let Some(id) = &auth.account_id {
-        config.push_str(&format!("header = \"Chatgpt-Account-Id: {}\"\n", quote(id)));
+    let mut command = Command::new("curl");
+    command.args([
+        "-q",
+        "-sS",
+        "--max-time",
+        "25",
+        "--config",
+        "-",
+        "-w",
+        "\n%{http_code}",
+        "-H",
+        "Accept: application/json",
+    ]);
+    for header in headers {
+        command.args(["-H", header]);
     }
-    let mut child = Command::new("curl")
-        .args([
-            "-q",
-            "-sS",
-            "--max-time",
-            "25",
-            "--config",
-            "-",
-            "-w",
-            "\n%{http_code}",
+    if let Some(body) = body {
+        command.args([
+            "-X",
+            "POST",
             "-H",
-            "Accept: application/json",
-            url,
-        ])
+            "Content-Type: application/json",
+            "--data-binary",
+            body,
+        ]);
+    }
+    let mut child = command
+        .arg(url)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| AppError::Other("could not start usage request".into()))?;
+        .map_err(|_| AppError::Other("could not start request".into()))?;
     child
         .stdin
         .take()
-        .ok_or_else(|| AppError::Other("usage request input unavailable".into()))?
+        .ok_or_else(|| AppError::Other("request input unavailable".into()))?
         .write_all(config.as_bytes())
-        .map_err(|_| AppError::Other("could not send usage request".into()))?;
+        .map_err(|_| AppError::Other("could not send request".into()))?;
     let output = child
         .wait_with_output()
-        .map_err(|_| AppError::Other("usage request failed".into()))?;
+        .map_err(|_| AppError::Other("request failed".into()))?;
     if !output.status.success() {
         return Err(AppError::Other(
-            "usage request timed out or could not connect".into(),
+            "request timed out or could not connect".into(),
         ));
     }
     let text = String::from_utf8_lossy(&output.stdout);
@@ -344,12 +436,170 @@ fn fetch_limits(auth: &CodexAuth) -> Result<LimitLimits, String> {
         .filter(|limit| !limit.is_null())
         .map(|limit| codex_windows(limit, plan.as_deref().unwrap_or_default()))
         .unwrap_or_default();
+    // Like T3 Code, an unreadable credit list hides the credits rather than failing the limits.
+    let reset_credits = https_get(RESET_CREDITS_URL, auth)
+        .ok()
+        .filter(|(status, _)| (200..300).contains(status))
+        .and_then(|(_, body)| reset_credits_from(&body, OffsetDateTime::now_utc()));
     Ok(LimitLimits {
         checked_at: iso_now(),
         plan: plan.or_else(|| auth.plan.clone()),
         windows,
-        reset_credits: None,
+        reset_credits,
     })
+}
+
+/// The credits a reset can spend, as T3 Code lists them: Codex rate-limit resets that are still
+/// available and not yet expired, soonest expiry first.
+fn reset_credits_from(body: &str, now: OffsetDateTime) -> Option<ResetCredits> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let mut available: Vec<(OffsetDateTime, &str)> = value
+        .get("credits")?
+        .as_array()?
+        .iter()
+        .filter(|credit| {
+            credit.get("reset_type").and_then(Value::as_str) == Some("codex_rate_limits")
+                && credit.get("status").and_then(Value::as_str) == Some("available")
+        })
+        .filter_map(|credit| {
+            let expires = credit.get("expires_at").and_then(Value::as_str)?;
+            let expires = OffsetDateTime::parse(expires, &Rfc3339).ok()?;
+            Some((expires, credit.get("id").and_then(Value::as_str)?))
+        })
+        .filter(|(expires, _)| *expires > now)
+        .collect();
+    available.sort();
+    let next = available.first();
+    Some(ResetCredits {
+        available_count: available.len() as u64,
+        next_credit_id: next.map(|(_, id)| id.to_string()),
+        next_expires_at: next.and_then(|(expires, _)| expires.format(&Rfc3339).ok()),
+    })
+}
+
+/// T3 Code's redeem request id for one credit of one account.
+fn redeem_request_id(account: &str, credit_id: &str) -> String {
+    uuid::Uuid::new_v5(
+        &CREDIT_REDEEM_NAMESPACE,
+        format!("{account}:{credit_id}").as_bytes(),
+    )
+    .to_string()
+}
+
+/// One request to CLIProxyAPI's management API, authorised with the stored management key.
+fn management(path: &str, key: &str, body: Option<&Value>) -> Result<Value, String> {
+    let body = body.map(Value::to_string);
+    let (status, response) = curl(
+        &format!("{MANAGEMENT_URL}/{path}"),
+        &[("Authorization", format!("Bearer {key}"))],
+        &["Content-Type: application/json"],
+        body.as_deref(),
+    )
+    .map_err(|_| "the proxy is not answering on 127.0.0.1:8317".to_string())?;
+    match status {
+        200..=299 => serde_json::from_str(&response)
+            .map_err(|_| "the proxy gave an unreadable answer".to_string()),
+        401 | 403 => Err("the proxy refused the stored management key".to_string()),
+        404 if path == "auth-files" => {
+            Err("the proxy's management API is turned off (no secret-key)".to_string())
+        }
+        status => Err(format!("the proxy answered {status}")),
+    }
+}
+
+/// The proxy's handle for the account a Dev Console auth file holds. CLIProxyAPI names each
+/// account after its auth file.
+fn proxy_auth_index(files: &Value, auth_id: &str) -> Option<String> {
+    files
+        .get("files")?
+        .as_array()?
+        .iter()
+        .find(|file| {
+            file.get("id").and_then(Value::as_str) == Some(auth_id)
+                || file.get("name").and_then(Value::as_str) == Some(auth_id)
+        })?
+        .get("auth_index")?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn stored_management_key() -> Result<String, String> {
+    crate::keyring::read_secret(crate::keyring::CLIPROXY_MANAGEMENT_ACCOUNT)?.ok_or_else(|| {
+        "no proxy management key is stored; run `dev-console cliproxy set-management-key`"
+            .to_string()
+    })
+}
+
+/// Tells the proxy the account is usable again, as T3 Code does after a reset, so it stops
+/// routing around the account's cooldown.
+fn clear_proxy_cooldown(auth: &CodexAuth) -> Result<(), String> {
+    let key = stored_management_key()?;
+    let files = management("auth-files", &key, None)?;
+    let index = proxy_auth_index(&files, &auth.id)
+        .ok_or_else(|| format!("the proxy does not list {}", auth.id))?;
+    management(
+        "reset-quota",
+        &key,
+        Some(&serde_json::json!({ "auth_index": index })),
+    )
+    .map(drop)
+}
+
+/// Whether a reset can also clear the proxy's cooldown: the key is stored, the proxy accepts it,
+/// and it lists the account Dev Console reads. Answers the account's file name.
+pub fn check_proxy_management() -> Result<String, String> {
+    let auth = read_codex_auth().map_err(|error| error.to_string())?;
+    let files = management("auth-files", &stored_management_key()?, None)?;
+    proxy_auth_index(&files, &auth.id)
+        .map(|_| auth.id.clone())
+        .ok_or_else(|| format!("the proxy does not list {}", auth.id))
+}
+
+/// Spends one listed reset credit on the ChatGPT backend, then, when the account's limits were
+/// cleared, clears the proxy's cooldown for it.
+pub fn redeem_reset_credit(credit_id: &str) -> AppResult<ResetCreditResult> {
+    let auth = read_codex_auth()?;
+    let account = auth.account_id.as_deref().unwrap_or(&auth.id);
+    let body = serde_json::json!({
+        "redeem_request_id": redeem_request_id(account, credit_id),
+        "credit_id": credit_id,
+    })
+    .to_string();
+    let (status, response) = https_post(RESET_CREDITS_CONSUME_URL, &auth, &body)?;
+    if status == 401 {
+        return Err(AppError::Other(
+            "the Codex token was rejected (401); refresh the sign-in through the proxy".into(),
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Err(AppError::Other(format!(
+            "the Codex reset endpoint answered {status}"
+        )));
+    }
+    let outcome = parse_reset_outcome(&response)?;
+    let cleared = matches!(
+        outcome,
+        ResetCreditOutcome::Reset | ResetCreditOutcome::AlreadyRedeemed
+    );
+    Ok(ResetCreditResult {
+        outcome,
+        warning: if cleared {
+            clear_proxy_cooldown(&auth).err().map(|error| {
+                format!(
+                    "Credit redeemed, but the proxy cooldown was not cleared: {error}. Routing may resume after its cooldown expires."
+                )
+            })
+        } else {
+            None
+        },
+    })
+}
+
+fn parse_reset_outcome(body: &str) -> AppResult<ResetCreditOutcome> {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| ResetCreditOutcome::from_code(value.get("code")?.as_str()?))
+        .ok_or_else(|| AppError::Other("the Codex reset endpoint gave an unexpected answer".into()))
 }
 
 struct WindowRange {
@@ -614,6 +864,76 @@ pub fn cliproxy_local_usage(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reset_credits_are_the_unexpired_codex_credits_soonest_first() {
+        let now = OffsetDateTime::parse("2026-11-23T12:00:00Z", &Rfc3339).unwrap();
+        let body = json!({"credits": [
+            {"id": "later", "status": "available", "reset_type": "codex_rate_limits",
+             "expires_at": "2026-12-20T09:00:00Z"},
+            {"id": "soonest", "status": "available", "reset_type": "codex_rate_limits",
+             "expires_at": "2026-12-05T19:46:40Z"},
+            {"id": "spent", "status": "redeemed", "reset_type": "codex_rate_limits",
+             "expires_at": "2026-11-30T00:00:00Z"},
+            {"id": "expired", "status": "available", "reset_type": "codex_rate_limits",
+             "expires_at": "2026-11-23T11:59:59Z"},
+            {"id": "other", "status": "available", "reset_type": "something_else",
+             "expires_at": "2026-11-25T00:00:00Z"},
+        ]})
+        .to_string();
+        let credits = reset_credits_from(&body, now).expect("a credit list");
+        assert_eq!(credits.available_count, 2);
+        assert_eq!(credits.next_credit_id.as_deref(), Some("soonest"));
+        assert_eq!(
+            credits.next_expires_at.as_deref(),
+            Some("2026-12-05T19:46:40Z")
+        );
+        // An empty list still answers, so the UI can say none are banked.
+        let none = reset_credits_from(r#"{"credits":[]}"#, now).expect("a credit list");
+        assert_eq!(none.available_count, 0);
+        assert_eq!(none.next_credit_id, None);
+        assert!(reset_credits_from("not json", now).is_none());
+    }
+
+    #[test]
+    fn the_proxy_account_is_found_by_its_auth_file_name() {
+        let files = json!({"files": [
+            {"id": "codex-other.json", "name": "codex-other.json", "auth_index": "1111"},
+            {"id": "codex-synthetic.json", "name": "codex-synthetic.json", "auth_index": "2222"},
+        ]});
+        assert_eq!(
+            proxy_auth_index(&files, "codex-synthetic.json").as_deref(),
+            Some("2222")
+        );
+        assert_eq!(proxy_auth_index(&files, "codex-missing.json"), None);
+        assert_eq!(proxy_auth_index(&json!({}), "codex-synthetic.json"), None);
+    }
+
+    #[test]
+    fn the_redeem_request_id_matches_t3_codes_uuid_v5() {
+        // Python's uuid.uuid5 over the same namespace and "account:credit" name.
+        assert_eq!(
+            redeem_request_id("acct-1", "credit-1"),
+            "2472b232-eb38-5124-a485-dc9b3151e444"
+        );
+    }
+
+    #[test]
+    fn reset_outcomes_map_from_the_backend_codes() {
+        for (code, outcome) in [
+            ("reset", ResetCreditOutcome::Reset),
+            ("nothing_to_reset", ResetCreditOutcome::NothingToReset),
+            ("no_credit", ResetCreditOutcome::NoCredit),
+            ("already_redeemed", ResetCreditOutcome::AlreadyRedeemed),
+        ] {
+            assert_eq!(ResetCreditOutcome::from_code(code), Some(outcome));
+            let body = json!({ "code": code }).to_string();
+            assert_eq!(parse_reset_outcome(&body).unwrap(), outcome);
+        }
+        assert!(parse_reset_outcome(r#"{"code":"surprise"}"#).is_err());
+        assert!(parse_reset_outcome("{}").is_err());
+    }
+
     #[test]
     fn limits_merge_into_history_without_dropping_either_half() {
         let mut usage = CliproxyUsageResponse {

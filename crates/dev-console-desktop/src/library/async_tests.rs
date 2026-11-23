@@ -149,8 +149,15 @@ fn a_suggestion_selection_refuses_an_older_saved_entry_answer() {
 mod usage_refresh {
     use super::*;
     use crate::library::usage::Sources;
-    use dev_console_core::cliproxy::{Account, CliproxyLimits, CliproxyUsageResponse, UsageRecord};
+    use dev_console_core::cliproxy::{
+        Account, CliproxyLimits, CliproxyUsageResponse, ResetCreditOutcome, ResetCreditResult,
+        ResetCredits, UsageRecord,
+    };
     use dev_console_core::error::AppResult;
+
+    fn no_redeem(_: &str) -> AppResult<ResetCreditResult> {
+        panic!("a test that never confirms a reset spent a credit")
+    }
 
     fn history(session: &str) -> CliproxyUsageResponse {
         CliproxyUsageResponse {
@@ -202,6 +209,7 @@ mod usage_refresh {
         library.usage_sources = Sources {
             local,
             limits: online,
+            redeem: no_redeem,
         };
         library.open_usage();
         assert!(library.usage.busy && library.usage.limits_busy);
@@ -233,6 +241,7 @@ mod usage_refresh {
         library.usage_sources = Sources {
             local,
             limits: first,
+            redeem: no_redeem,
         };
         library.open_usage();
         queue.flush(&mut library);
@@ -240,6 +249,7 @@ mod usage_refresh {
         library.usage_sources = Sources {
             local,
             limits: second,
+            redeem: no_redeem,
         };
         library.refresh_usage();
         assert!(queue.step(&mut library), "the history answer lands");
@@ -270,6 +280,7 @@ mod usage_refresh {
         library.usage_sources = Sources {
             local,
             limits: online,
+            redeem: no_redeem,
         };
         library.refresh_usage();
         library.refresh_usage();
@@ -304,6 +315,7 @@ mod usage_refresh {
         library.usage_sources = Sources {
             local,
             limits: online,
+            redeem: no_redeem,
         };
         library.usage.data = Some(history("synthetic-kept"));
         library.refresh_limits();
@@ -318,5 +330,84 @@ mod usage_refresh {
         assert_eq!(data.records[0].session, "synthetic-kept");
         assert_eq!(data.account.email.as_deref(), Some("refreshed@example.com"));
         assert!(!library.usage.limits_busy);
+    }
+
+    #[test]
+    fn a_reset_spends_the_confirmed_credit_and_rereads_the_limits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        static REDEEMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static ONLINE: AtomicUsize = AtomicUsize::new(0);
+        fn local(_: Option<String>, _: Option<String>) -> AppResult<CliproxyUsageResponse> {
+            Ok(history("synthetic-local"))
+        }
+        fn online() -> CliproxyLimits {
+            ONLINE.fetch_add(1, Ordering::SeqCst);
+            limits("synthetic@example.com")
+        }
+        fn redeem(credit_id: &str) -> AppResult<ResetCreditResult> {
+            REDEEMED.lock().unwrap().push(credit_id.to_string());
+            Ok(ResetCreditResult {
+                outcome: ResetCreditOutcome::Reset,
+                warning: None,
+            })
+        }
+        let (_fixture, mut library, queue) = library();
+        library.usage_sources = Sources {
+            local,
+            limits: online,
+            redeem,
+        };
+        let mut data = history("synthetic-local");
+        data.limits = limits("synthetic@example.com").limits;
+        data.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
+            available_count: 2,
+            next_credit_id: Some("synthetic-credit".into()),
+            next_expires_at: None,
+        });
+        library.usage.data = Some(data);
+
+        library.request_reset_credit();
+        library.cancel_reset_credit();
+        library.confirm_reset_credit();
+        assert!(
+            REDEEMED.lock().unwrap().is_empty(),
+            "a cancelled confirmation spent a credit"
+        );
+
+        library.request_reset_credit();
+        assert_eq!(
+            library.usage.pending_reset.as_deref(),
+            Some("synthetic-credit")
+        );
+        library.confirm_reset_credit();
+        assert!(library.usage.reset_busy && library.usage.pending_reset.is_none());
+        queue.flush(&mut library);
+        assert_eq!(*REDEEMED.lock().unwrap(), ["synthetic-credit"]);
+        assert!(!library.usage.reset_busy);
+        assert_eq!(
+            library.usage.reset_message.as_deref(),
+            Some("Reset applied. Your windows have cleared.")
+        );
+        assert_eq!(
+            ONLINE.load(Ordering::SeqCst),
+            1,
+            "the limits were not re-read"
+        );
+    }
+
+    #[test]
+    fn no_listed_credit_means_no_confirmation() {
+        let (_fixture, mut library, _queue) = library();
+        let mut data = history("synthetic-local");
+        data.limits = limits("synthetic@example.com").limits;
+        data.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
+            available_count: 0,
+            next_credit_id: None,
+            next_expires_at: None,
+        });
+        library.usage.data = Some(data);
+        library.request_reset_credit();
+        assert!(library.usage.pending_reset.is_none());
     }
 }

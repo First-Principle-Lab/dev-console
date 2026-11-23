@@ -5,6 +5,11 @@ Every release of Dev Console, newest first. Each version matches a GitHub releas
 
 ## Unreleased
 
+### Added
+
+- Show the Codex account's banked free reset credits on the CLI Proxy Limits tab, with when the next one expires, and spend one with **Use reset** after a confirmation. It redeems the credit the way T3 Code does, so pressing the same credit in both apps never spends two, and then clears CLIProxyAPI's cooldown for the account so the proxy routes to it again at once.
+- Add `dev-console cliproxy set-management-key`, which stores CLIProxyAPI's management key (read from stdin) in the system keyring, and `dev-console cliproxy status`, which checks the key against the proxy and reports the account's reset credits.
+
 ### Changed
 
 - Refresh the CLI Proxy Limits tab by re-reading only the signed-in account's limits, and keep the cost and token history already loaded on screen.

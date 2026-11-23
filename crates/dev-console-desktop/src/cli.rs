@@ -5,6 +5,12 @@ pub enum VaultCommand {
     Status,
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum CliproxyCommand {
+    SetManagementKey,
+    Status,
+}
+
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum Intent {
     /// `dev-console` / `dev-console --library`
@@ -14,6 +20,7 @@ pub enum Intent {
     /// `dev-console --finder`
     Finder,
     Vault(VaultCommand),
+    Cliproxy(CliproxyCommand),
     /// `dev-console import bitwarden <file>`
     ImportBitwarden(String),
     /// `dev-console import project <dir>`: list what the folder defines, save nothing.
@@ -48,6 +55,10 @@ Usage:
   dev-console import project <dir> --all
                                import every task that folder defines
   dev-console history setup    enable project-aware tracking for new zsh terminals
+  dev-console cliproxy set-management-key
+                               store CLIProxyAPI's management key (read from stdin) in the
+                               keyring, so a reset credit also clears the proxy's cooldown
+  dev-console cliproxy status  check the management key and the account's reset credits
   dev-console --version
   dev-console --help
 ";
@@ -81,6 +92,11 @@ where
                 _ => Intent::Help,
             }
         }
+        "cliproxy" => match iter.next().as_ref().map(|s| s.as_ref()) {
+            Some("set-management-key") => Intent::Cliproxy(CliproxyCommand::SetManagementKey),
+            Some("status") | None => Intent::Cliproxy(CliproxyCommand::Status),
+            _ => Intent::Help,
+        },
         "import" => {
             let kind = iter.next().map(|s| s.as_ref().to_string());
             match kind.as_deref() {
@@ -148,6 +164,16 @@ mod tests {
         assert_eq!(parse(["--version"]), Intent::Version);
         assert_eq!(parse(["--nope"]), Intent::Help);
         assert_eq!(parse(["vault", "nuke"]), Intent::Help);
+        assert_eq!(
+            parse(["cliproxy", "set-management-key"]),
+            Intent::Cliproxy(CliproxyCommand::SetManagementKey)
+        );
+        assert_eq!(
+            parse(["cliproxy", "status"]),
+            Intent::Cliproxy(CliproxyCommand::Status)
+        );
+        // The key is never an argument.
+        assert_eq!(parse(["cliproxy", "set-management-key-now"]), Intent::Help);
     }
 
     #[test]
