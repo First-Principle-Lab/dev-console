@@ -142,3 +142,272 @@ fn a_suggestion_selection_refuses_an_older_saved_entry_answer() {
     assert!(library.details.is_none());
     assert!(library.editing.is_none());
 }
+
+/* The CLI Proxy dashboard reads local history before the online limits, so the totals are on
+ * screen without waiting for the network. These drive that order through the real refresh code
+ * with synthetic sources: no transcripts are read and no request leaves the machine. */
+mod usage_refresh {
+    use super::*;
+    use crate::library::usage::Sources;
+    use dev_console_core::cliproxy::{
+        Account, CliproxyLimits, CliproxyUsageResponse, ResetCreditOutcome, ResetCreditResult,
+        ResetCredits, UsageRecord,
+    };
+    use dev_console_core::error::AppResult;
+
+    fn no_redeem(_: &str) -> AppResult<ResetCreditResult> {
+        panic!("a test that never confirms a reset spent a credit")
+    }
+
+    fn history(session: &str) -> CliproxyUsageResponse {
+        CliproxyUsageResponse {
+            account: Account::default(),
+            limits: None,
+            limits_error: None,
+            records: vec![UsageRecord {
+                ts: "2026-11-12T10:00:00Z".into(),
+                session: session.into(),
+                model: "gpt-6-sol".into(),
+                input_tokens: 100,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 10,
+                reasoning_tokens: 0,
+            }],
+        }
+    }
+
+    fn limits(email: &str) -> CliproxyLimits {
+        let mut data = history("synthetic-limits");
+        data.account.email = Some(email.into());
+        data.limits = Some(dev_console_core::cliproxy::LimitLimits {
+            checked_at: "2026-11-12T10:00:00Z".into(),
+            plan: Some("plus".into()),
+            windows: Vec::new(),
+            reset_credits: None,
+        });
+        data.limits_snapshot()
+    }
+
+    fn email(library: &Library) -> Option<String> {
+        library
+            .usage
+            .data
+            .as_ref()
+            .and_then(|data| data.account.email.clone())
+    }
+
+    #[test]
+    fn totals_land_before_the_online_limits_answer() {
+        fn local(_: Option<String>, _: Option<String>) -> AppResult<CliproxyUsageResponse> {
+            Ok(history("synthetic-local"))
+        }
+        fn online() -> CliproxyLimits {
+            limits("synthetic@example.com")
+        }
+        let (_fixture, mut library, queue) = library();
+        library.usage_sources = Sources {
+            local,
+            limits: online,
+            redeem: no_redeem,
+        };
+        library.open_usage();
+        assert!(library.usage.busy && library.usage.limits_busy);
+        assert!(library.usage.data.is_none());
+        assert!(queue.step(&mut library), "the history answer lands");
+        let data = library.usage.data.as_ref().expect("history lands first");
+        assert_eq!(data.records[0].session, "synthetic-local");
+        assert!(data.limits.is_none(), "limits are still pending");
+        assert!(!library.usage.busy);
+        assert!(library.usage.limits_busy);
+        assert!(queue.step(&mut library), "the limits answer lands next");
+        assert!(!library.usage.limits_busy);
+        assert_eq!(email(&library).as_deref(), Some("synthetic@example.com"));
+        assert!(library.usage.data.as_ref().unwrap().limits.is_some());
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_previous_limits_until_the_new_ones_land() {
+        fn local(_: Option<String>, _: Option<String>) -> AppResult<CliproxyUsageResponse> {
+            Ok(history("synthetic-local"))
+        }
+        fn first() -> CliproxyLimits {
+            limits("first@example.com")
+        }
+        fn second() -> CliproxyLimits {
+            limits("second@example.com")
+        }
+        let (_fixture, mut library, queue) = library();
+        library.usage_sources = Sources {
+            local,
+            limits: first,
+            redeem: no_redeem,
+        };
+        library.open_usage();
+        queue.flush(&mut library);
+        assert_eq!(email(&library).as_deref(), Some("first@example.com"));
+        library.usage_sources = Sources {
+            local,
+            limits: second,
+            redeem: no_redeem,
+        };
+        library.refresh_usage();
+        assert!(queue.step(&mut library), "the history answer lands");
+        assert_eq!(
+            email(&library).as_deref(),
+            Some("first@example.com"),
+            "the old limits stay on screen while the new ones are pending"
+        );
+        assert!(library.usage.limits_busy);
+        assert!(queue.step(&mut library), "the limits answer lands");
+        assert_eq!(email(&library).as_deref(), Some("second@example.com"));
+    }
+
+    #[test]
+    fn an_older_history_answer_cannot_replace_a_newer_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOCAL: AtomicUsize = AtomicUsize::new(0);
+        static ONLINE: AtomicUsize = AtomicUsize::new(0);
+        fn local(_: Option<String>, _: Option<String>) -> AppResult<CliproxyUsageResponse> {
+            let n = LOCAL.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(history(&format!("synthetic-{n}")))
+        }
+        fn online() -> CliproxyLimits {
+            let n = ONLINE.fetch_add(1, Ordering::SeqCst) + 1;
+            limits(&format!("synthetic-{n}@example.com"))
+        }
+        let (_fixture, mut library, queue) = library();
+        library.usage_sources = Sources {
+            local,
+            limits: online,
+            redeem: no_redeem,
+        };
+        library.refresh_usage();
+        library.refresh_usage();
+        queue.flush(&mut library);
+        assert_eq!(
+            library.usage.data.as_ref().unwrap().records[0].session,
+            "synthetic-2"
+        );
+        assert_eq!(email(&library).as_deref(), Some("synthetic-1@example.com"));
+        assert_eq!(
+            ONLINE.load(Ordering::SeqCst),
+            1,
+            "a superseded refresh never asks for limits"
+        );
+        assert!(!library.usage.limits_busy);
+    }
+
+    #[test]
+    fn a_limits_only_refresh_leaves_the_loaded_history_alone() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOCAL: AtomicUsize = AtomicUsize::new(0);
+        static ONLINE: AtomicUsize = AtomicUsize::new(0);
+        fn local(_: Option<String>, _: Option<String>) -> AppResult<CliproxyUsageResponse> {
+            LOCAL.fetch_add(1, Ordering::SeqCst);
+            Ok(history("synthetic-local"))
+        }
+        fn online() -> CliproxyLimits {
+            ONLINE.fetch_add(1, Ordering::SeqCst);
+            limits("refreshed@example.com")
+        }
+        let (_fixture, mut library, queue) = library();
+        library.usage_sources = Sources {
+            local,
+            limits: online,
+            redeem: no_redeem,
+        };
+        library.usage.data = Some(history("synthetic-kept"));
+        library.refresh_limits();
+        queue.flush(&mut library);
+        assert_eq!(
+            LOCAL.load(Ordering::SeqCst),
+            0,
+            "limits refresh rescanned history"
+        );
+        assert_eq!(ONLINE.load(Ordering::SeqCst), 1);
+        let data = library.usage.data.as_ref().unwrap();
+        assert_eq!(data.records[0].session, "synthetic-kept");
+        assert_eq!(data.account.email.as_deref(), Some("refreshed@example.com"));
+        assert!(!library.usage.limits_busy);
+    }
+
+    #[test]
+    fn a_reset_spends_the_confirmed_credit_and_rereads_the_limits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        static REDEEMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static ONLINE: AtomicUsize = AtomicUsize::new(0);
+        fn local(_: Option<String>, _: Option<String>) -> AppResult<CliproxyUsageResponse> {
+            Ok(history("synthetic-local"))
+        }
+        fn online() -> CliproxyLimits {
+            ONLINE.fetch_add(1, Ordering::SeqCst);
+            limits("synthetic@example.com")
+        }
+        fn redeem(credit_id: &str) -> AppResult<ResetCreditResult> {
+            REDEEMED.lock().unwrap().push(credit_id.to_string());
+            Ok(ResetCreditResult {
+                outcome: ResetCreditOutcome::Reset,
+                warning: None,
+            })
+        }
+        let (_fixture, mut library, queue) = library();
+        library.usage_sources = Sources {
+            local,
+            limits: online,
+            redeem,
+        };
+        let mut data = history("synthetic-local");
+        data.limits = limits("synthetic@example.com").limits;
+        data.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
+            available_count: 2,
+            next_credit_id: Some("synthetic-credit".into()),
+            next_expires_at: None,
+        });
+        library.usage.data = Some(data);
+
+        library.request_reset_credit();
+        library.cancel_reset_credit();
+        library.confirm_reset_credit();
+        assert!(
+            REDEEMED.lock().unwrap().is_empty(),
+            "a cancelled confirmation spent a credit"
+        );
+
+        library.request_reset_credit();
+        assert_eq!(
+            library.usage.pending_reset.as_deref(),
+            Some("synthetic-credit")
+        );
+        library.confirm_reset_credit();
+        assert!(library.usage.reset_busy && library.usage.pending_reset.is_none());
+        queue.flush(&mut library);
+        assert_eq!(*REDEEMED.lock().unwrap(), ["synthetic-credit"]);
+        assert!(!library.usage.reset_busy);
+        assert_eq!(
+            library.usage.reset_message.as_deref(),
+            Some("Reset applied. Your windows have cleared.")
+        );
+        assert_eq!(
+            ONLINE.load(Ordering::SeqCst),
+            1,
+            "the limits were not re-read"
+        );
+    }
+
+    #[test]
+    fn no_listed_credit_means_no_confirmation() {
+        let (_fixture, mut library, _queue) = library();
+        let mut data = history("synthetic-local");
+        data.limits = limits("synthetic@example.com").limits;
+        data.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
+            available_count: 0,
+            next_credit_id: None,
+            next_expires_at: None,
+        });
+        library.usage.data = Some(data);
+        library.request_reset_credit();
+        assert!(library.usage.pending_reset.is_none());
+    }
+}

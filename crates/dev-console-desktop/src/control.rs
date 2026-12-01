@@ -22,7 +22,7 @@ use crate::hub::Hub;
 use dev_console_core::services::WindowCommand;
 use serde::{Deserialize, Serialize};
 
-use crate::cli::VaultCommand;
+use crate::cli::{CliproxyCommand, VaultCommand};
 
 use dev_console_core::error::{AppError, AppResult};
 use dev_console_core::models::{EntriesChanged, VaultState};
@@ -644,4 +644,48 @@ fn refresh_menu(hub: &Hub) -> AppResult<()> {
         refresh();
     }
     Ok(())
+}
+
+/// `dev-console cliproxy set-management-key` and `dev-console cliproxy status`. The key is read
+/// from stdin, so it never appears in process arguments or shell history, and is never printed.
+pub fn run_cliproxy(command: CliproxyCommand) -> AppResult<i32> {
+    use dev_console_core::{cliproxy, keyring};
+    if command == CliproxyCommand::SetManagementKey {
+        let mut key = String::new();
+        std::io::stdin()
+            .read_line(&mut key)
+            .map_err(|e| AppError::Validation(format!("cannot read the key from stdin: {e}")))?;
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(AppError::Validation(
+                "pipe the proxy's management key on stdin".into(),
+            ));
+        }
+        keyring::write_secret(keyring::CLIPROXY_MANAGEMENT_ACCOUNT, key)
+            .map_err(AppError::VaultUnavailable)?;
+        println!("Stored the proxy management key in the system keyring.");
+    }
+    let management = cliproxy::check_proxy_management();
+    match &management {
+        Ok(account) => println!("Proxy management: ready ({account} is listed)"),
+        Err(error) => println!("Proxy management: {error}"),
+    }
+    let limits = cliproxy::cliproxy_limits();
+    match (&limits.limits, &limits.limits_error) {
+        (Some(limits), _) => match &limits.reset_credits {
+            Some(credits) => println!(
+                "Reset credits: {} banked{}",
+                credits.available_count,
+                credits
+                    .next_expires_at
+                    .as_deref()
+                    .map(|at| format!(", next expires {at}"))
+                    .unwrap_or_default()
+            ),
+            None => println!("Reset credits: the credit list could not be read"),
+        },
+        (None, Some(error)) => println!("Reset credits: {error}"),
+        (None, None) => println!("Reset credits: Codex reports no limits"),
+    }
+    Ok(if management.is_ok() { 0 } else { 1 })
 }

@@ -1,13 +1,40 @@
+use dev_console_core::cliproxy::{
+    CliproxyLimits, CliproxyUsageResponse, ResetCreditOutcome, ResetCreditResult, ResetCredits,
+};
+use dev_console_core::error::AppResult;
 use dev_console_core::models::{Kind, WindowIntent};
 use dev_console_core::services::AppEvent;
+use dev_console_desktop::library::usage::Sources;
 use dev_console_ui_tests::Profile;
 use rune::Tx;
+
+/// Synthetic reads, so a refresh here never touches the owner's transcripts or the network.
+fn fake_sources() -> Sources {
+    fn local(_: Option<String>, _: Option<String>) -> AppResult<CliproxyUsageResponse> {
+        Ok(dev_console_ui_tests::usage_fixture())
+    }
+    fn limits() -> CliproxyLimits {
+        dev_console_ui_tests::usage_fixture().limits_snapshot()
+    }
+    Sources {
+        local,
+        limits,
+        redeem: no_redeem,
+    }
+}
+
+fn no_redeem(_: &str) -> AppResult<ResetCreditResult> {
+    panic!("a test that never confirms a reset spent a credit")
+}
 
 #[test]
 fn usage_navigation_refresh_and_return_to_commands() {
     let profile = Profile::new("usage-tabs");
     let mut stage = profile.library();
-    stage.apply(|s| s.usage.data = Some(dev_console_ui_tests::usage_fixture()));
+    stage.apply(|s| {
+        s.usage_sources = fake_sources();
+        s.usage.data = Some(dev_console_ui_tests::usage_fixture());
+    });
     assert!(stage.press("tab-cliproxy"));
     assert!(stage.state().usage.open);
     assert!(stage.has("usage-chart"));
@@ -123,4 +150,190 @@ fn opening_an_entry_from_outside_leaves_the_dashboard() {
     assert!(!stage.state().usage.open);
     assert!(!stage.has("cliproxy-usage"));
     assert_eq!(stage.state().selected_id.as_deref(), Some(id.as_str()));
+}
+
+#[test]
+fn pending_history_never_draws_zero_totals() {
+    let profile = Profile::new("usage-loading");
+    let mut stage = profile.library();
+    // Hold the initial read pending, as a slow disk would.
+    stage.apply(|s| {
+        s.usage.busy = true;
+        s.open_usage();
+    });
+    assert!(stage.has("usage-loading"));
+    assert!(!stage.has("usage-overview"));
+    assert!(!stage.has("usage-totals"));
+    assert!(!stage.shows("$0.00"));
+    stage.apply(|s| {
+        s.usage.busy = false;
+        s.usage.error = Some("Synthetic read failure".into());
+    });
+    assert!(stage.shows("Synthetic read failure"));
+    assert!(!stage.has("usage-totals"));
+    stage.apply(|s| {
+        s.usage.error = None;
+        s.usage.data = Some(dev_console_ui_tests::usage_fixture());
+    });
+    assert!(stage.has("usage-totals"));
+    assert!(stage.has("usage-model-row-0"));
+    assert!(!stage.has("usage-loading"));
+}
+
+#[test]
+fn local_totals_are_visible_while_online_limits_are_pending() {
+    let profile = Profile::new("usage-local-first");
+    let mut stage = profile.library();
+    stage.apply(|s| {
+        let mut data = dev_console_ui_tests::usage_fixture();
+        data.limits = None;
+        s.usage.data = Some(data);
+        s.usage.limits_busy = true;
+        s.open_usage();
+    });
+    assert!(stage.has("usage-totals"));
+    assert!(stage.has("usage-model-row-0"));
+    assert!(stage.press("usage-metric-2"));
+    assert!(stage.shows("Loading Codex limits…"));
+    assert!(!stage.shows("Codex reports no subscription limits."));
+    stage.apply(|s| {
+        s.usage.limits_busy = false;
+        s.usage.data.as_mut().unwrap().limits_error = Some("Synthetic network timeout".into());
+    });
+    assert!(stage.shows("Synthetic network timeout"));
+    assert!(stage.press("usage-metric-0"));
+    assert!(stage.has("usage-model-row-0"));
+    // A refresh keeps the previous totals instead of flashing back to zero.
+    stage.apply(|s| s.usage.busy = true);
+    assert!(stage.has("usage-totals"));
+    assert!(!stage.has("usage-loading"));
+}
+
+#[test]
+fn refresh_on_the_limits_tab_reads_only_limits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static LOCAL: AtomicUsize = AtomicUsize::new(0);
+    static ONLINE: AtomicUsize = AtomicUsize::new(0);
+    fn local(_: Option<String>, _: Option<String>) -> AppResult<CliproxyUsageResponse> {
+        LOCAL.fetch_add(1, Ordering::SeqCst);
+        Ok(dev_console_ui_tests::usage_fixture())
+    }
+    fn limits() -> CliproxyLimits {
+        ONLINE.fetch_add(1, Ordering::SeqCst);
+        let mut data = dev_console_ui_tests::usage_fixture();
+        data.limits.as_mut().unwrap().plan = Some("refreshed".into());
+        data.limits_snapshot()
+    }
+    let profile = Profile::new("usage-limits-only");
+    let mut stage = profile.library();
+    stage.apply(|s| {
+        s.usage_sources = Sources {
+            local,
+            limits,
+            redeem: no_redeem,
+        };
+        s.usage.data = Some(dev_console_ui_tests::usage_fixture());
+        s.open_usage();
+        s.usage.metric = 2;
+    });
+    assert!(stage.press("usage-refresh"));
+    // The Limits tab shows limits, so its refresh must not rescan local history.
+    assert_eq!(
+        LOCAL.load(Ordering::SeqCst),
+        0,
+        "limits refresh rescanned history"
+    );
+    assert_eq!(ONLINE.load(Ordering::SeqCst), 1);
+    assert!(!stage.state().usage.limits_busy);
+    assert_eq!(
+        stage
+            .state()
+            .usage
+            .data
+            .as_ref()
+            .unwrap()
+            .limits
+            .as_ref()
+            .unwrap()
+            .plan
+            .as_deref(),
+        Some("refreshed")
+    );
+    // Cost and Tokens still refresh both halves.
+    stage.apply(|s| s.usage.metric = 0);
+    assert!(stage.press("usage-refresh"));
+    assert_eq!(LOCAL.load(Ordering::SeqCst), 1);
+    assert_eq!(ONLINE.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn banked_reset_credits_are_spent_only_after_confirmation() {
+    use std::sync::Mutex;
+    static REDEEMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn with_credits() -> CliproxyUsageResponse {
+        let mut data = dev_console_ui_tests::usage_fixture();
+        data.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
+            available_count: 2,
+            next_credit_id: Some("synthetic-credit".into()),
+            next_expires_at: None,
+        });
+        data
+    }
+    fn local(_: Option<String>, _: Option<String>) -> AppResult<CliproxyUsageResponse> {
+        Ok(with_credits())
+    }
+    fn limits() -> CliproxyLimits {
+        with_credits().limits_snapshot()
+    }
+    fn redeem(credit_id: &str) -> AppResult<ResetCreditResult> {
+        REDEEMED.lock().unwrap().push(credit_id.to_string());
+        Ok(ResetCreditResult {
+            outcome: ResetCreditOutcome::NothingToReset,
+            warning: None,
+        })
+    }
+    let profile = Profile::new("usage-reset-credits");
+    let mut stage = profile.library();
+    stage.apply(|s| {
+        s.usage_sources = Sources {
+            local,
+            limits,
+            redeem,
+        };
+        s.usage.data = Some(with_credits());
+        s.open_usage();
+    });
+    assert!(stage.press("usage-metric-2"));
+    assert!(stage.has("usage-reset-credits"));
+    assert!(stage.shows("2 reset credits banked"));
+    assert!(stage.press("usage-use-reset"));
+    assert!(stage.has("reset-dialog"));
+    assert!(stage.press("cancel-reset"));
+    assert!(!stage.has("reset-dialog"));
+    assert!(REDEEMED.lock().unwrap().is_empty());
+    assert!(stage.press("usage-use-reset"));
+    assert!(stage.press("confirm-reset"));
+    assert!(!stage.has("reset-dialog"));
+    assert_eq!(*REDEEMED.lock().unwrap(), ["synthetic-credit"]);
+    // The backend's answer is what the dashboard reports, not an assumed success.
+    assert!(stage.shows("Nothing to reset right now."));
+}
+
+#[test]
+fn an_account_without_credits_says_so_and_offers_no_reset() {
+    let profile = Profile::new("usage-no-credits");
+    let mut stage = profile.library();
+    stage.apply(|s| {
+        let mut data = dev_console_ui_tests::usage_fixture();
+        data.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
+            available_count: 0,
+            next_credit_id: None,
+            next_expires_at: None,
+        });
+        s.usage.data = Some(data);
+        s.open_usage();
+        s.usage.metric = 2;
+    });
+    assert!(stage.shows("No reset credits banked"));
+    assert!(!stage.has("usage-use-reset"));
 }

@@ -520,8 +520,10 @@
     };
   }
 
-  function handleCliproxyUsage(payload) {
+  async function handleCliproxyUsage(payload) {
     state.cliproxyCalls.push({ since: payload.since, until: payload.until });
+    // A seeded delay holds the first answer pending, as a slow read would.
+    if (cliproxy.delayMs) await new Promise((resolve) => setTimeout(resolve, cliproxy.delayMs));
     if (cliproxy.fail) throw new Error(cliproxy.fail);
     if (cliproxy.limitsError) {
       return {
