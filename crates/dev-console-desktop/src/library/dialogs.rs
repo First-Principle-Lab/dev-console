@@ -350,6 +350,29 @@ pub fn output(state: &Library, output: &RunOutput, look: &Look) -> El {
     )
 }
 
+/// Spending one banked reset credit. It clears the account's current limit windows and cannot be
+/// undone, so it is asked for by name like Delete is.
+pub fn reset_credit(look: &Look) -> El {
+    shell(
+        look,
+        "reset-dialog",
+        "Use a reset credit?",
+        false,
+        vec![paragraph(
+            look,
+            "This redeems one credit on your account and clears the current rate-limit windows. It cannot be undone.",
+        )],
+        vec![
+            el().grow(1.0),
+            widgets::button(look, "cancel-reset", "Cancel", None, Variant::Default)
+                .on_press(|state: &mut Library| state.cancel_reset_credit()),
+            widgets::button(look, "confirm-reset", "Use credit", None, Variant::Primary)
+                .on_press(|state: &mut Library| state.confirm_reset_credit()),
+        ],
+        |state: &mut Library| state.cancel_reset_credit(),
+    )
+}
+
 pub fn unsaved(look: &Look) -> El {
     shell(
         look,

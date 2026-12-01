@@ -5,10 +5,34 @@ use crate::{
     theme::{size, text as ts, Look},
     widgets,
 };
-use dev_console_core::cliproxy::{CliproxyUsageResponse, UsageRecord};
+use dev_console_core::cliproxy::{
+    CliproxyLimits, CliproxyUsageResponse, ResetCreditOutcome, ResetCreditResult, ResetCredits,
+    UsageRecord,
+};
+use dev_console_core::error::AppResult;
 use rune::{col, el, row, text, El, ScrollSpec};
 use std::collections::{BTreeMap, BTreeSet};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+
+/// Where the dashboard's reads, and its one account action, come from: local history first, then
+/// the online account limits and the reset-credit redemption. Tests replace these so a refresh
+/// never reads the owner's transcripts or makes a network request.
+#[derive(Clone, Copy, Debug)]
+pub struct Sources {
+    pub local: fn(Option<String>, Option<String>) -> AppResult<CliproxyUsageResponse>,
+    pub limits: fn() -> CliproxyLimits,
+    pub redeem: fn(&str) -> AppResult<ResetCreditResult>,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Self {
+            local: dev_console_core::cliproxy::cliproxy_local_usage,
+            limits: dev_console_core::cliproxy::cliproxy_limits,
+            redeem: dev_console_core::cliproxy::redeem_reset_credit,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Usage {
@@ -20,6 +44,12 @@ pub struct Usage {
     pub busy: bool,
     pub limits_busy: bool,
     pub error: Option<String>,
+    /// A reset credit is being spent.
+    pub reset_busy: bool,
+    /// The credit the on-screen confirmation would spend.
+    pub pending_reset: Option<String>,
+    /// What the last reset did, or why it failed.
+    pub reset_message: Option<String>,
     /// The chart period under the pointer, and the plot width that maps the pointer onto it.
     pub hover: Option<usize>,
     plot_w: f32,
@@ -44,6 +74,7 @@ impl Library {
         }
     }
     pub fn refresh_usage(&mut self) {
+        let sources = self.usage_sources;
         self.usage.serial += 1;
         let serial = self.usage.serial;
         self.usage.busy = true;
@@ -54,7 +85,7 @@ impl Library {
             .ok();
         self.exec().clone().run(
             self,
-            move || dev_console_core::cliproxy::cliproxy_local_usage(since, None),
+            move || (sources.local)(since, None),
             move |state, result| {
                 if state.usage.serial != serial {
                     return;
@@ -64,23 +95,19 @@ impl Library {
                     Ok(mut data) => {
                         // Keep the last limits visible while refreshing them.
                         if let Some(previous) = &state.usage.data {
-                            data.account = previous.account.clone();
-                            data.limits = previous.limits.clone();
-                            data.limits_error = previous.limits_error.clone();
+                            data.apply_limits(previous.limits_snapshot());
                         }
                         state.usage.data = Some(data);
                         state.exec().clone().run(
                             state,
-                            dev_console_core::cliproxy::cliproxy_limits,
+                            move || (sources.limits)(),
                             move |state, limits| {
                                 if state.usage.serial != serial {
                                     return;
                                 }
                                 state.usage.limits_busy = false;
                                 if let Some(data) = &mut state.usage.data {
-                                    data.account = limits.account;
-                                    data.limits = limits.limits;
-                                    data.limits_error = limits.limits_error;
+                                    data.apply_limits(limits);
                                 }
                             },
                         );
@@ -92,6 +119,78 @@ impl Library {
                 }
             },
         );
+    }
+    /// Re-reads only the signed-in account's limits, leaving the loaded history alone.
+    pub fn refresh_limits(&mut self) {
+        let sources = self.usage_sources;
+        self.usage.serial += 1;
+        let serial = self.usage.serial;
+        self.usage.limits_busy = true;
+        self.usage.error = None;
+        self.exec().clone().run(
+            self,
+            move || (sources.limits)(),
+            move |state, limits| {
+                if state.usage.serial != serial {
+                    return;
+                }
+                state.usage.limits_busy = false;
+                if let Some(data) = &mut state.usage.data {
+                    data.apply_limits(limits);
+                }
+            },
+        );
+    }
+    /// Asks before spending the next credit: the reset cannot be undone.
+    pub fn request_reset_credit(&mut self) {
+        let next = self
+            .usage
+            .data
+            .as_ref()
+            .and_then(|data| data.limits.as_ref())
+            .and_then(|limits| limits.reset_credits.as_ref())
+            .and_then(|credits| credits.next_credit_id.clone());
+        if next.is_some() && !self.usage.reset_busy {
+            self.usage.pending_reset = next;
+        }
+    }
+    pub fn cancel_reset_credit(&mut self) {
+        self.usage.pending_reset = None;
+    }
+    /// Spends the confirmed credit, then re-reads the limits so the cleared windows and the new
+    /// count show. The message is the backend's outcome, not an assumption that the reset worked.
+    pub fn confirm_reset_credit(&mut self) {
+        let Some(credit_id) = self.usage.pending_reset.take() else {
+            return;
+        };
+        self.usage.reset_busy = true;
+        self.usage.reset_message = None;
+        let sources = self.usage_sources;
+        self.exec().clone().run(
+            self,
+            move || (sources.redeem)(&credit_id),
+            move |state, result| {
+                state.usage.reset_busy = false;
+                state.usage.reset_message = Some(match result {
+                    Ok(result) => match result.warning {
+                        Some(warning) => format!("{} {warning}", reset_sentence(result.outcome)),
+                        None => reset_sentence(result.outcome).to_string(),
+                    },
+                    Err(error) => format!("Could not use the reset: {error}"),
+                });
+                state.refresh_limits();
+            },
+        );
+    }
+}
+
+/// T3 Code's sentence for each outcome.
+fn reset_sentence(outcome: ResetCreditOutcome) -> &'static str {
+    match outcome {
+        ResetCreditOutcome::Reset => "Reset applied. Your windows have cleared.",
+        ResetCreditOutcome::NothingToReset => "Nothing to reset right now.",
+        ResetCreditOutcome::NoCredit => "No reset credit left.",
+        ResetCreditOutcome::AlreadyRedeemed => "That credit was already redeemed.",
     }
 }
 #[derive(Clone, Copy)]
@@ -317,7 +416,14 @@ pub fn view(state: &Library, look: &Look) -> El {
     controls = controls.child(if u.busy || u.limits_busy {
         widgets::disabled(refresh)
     } else {
-        refresh.on_press(|s: &mut Library| s.refresh_usage())
+        refresh.on_press(|s: &mut Library| {
+            // Limits are the only thing the Limits tab shows, so refresh just those.
+            if s.usage.metric == 2 && s.usage.data.is_some() {
+                s.refresh_limits()
+            } else {
+                s.refresh_usage()
+            }
+        })
     });
     let mut lead = row().gap(6.0).center_y();
     if state.narrow {
@@ -364,16 +470,11 @@ pub fn view(state: &Library, look: &Look) -> El {
     if let Some(error) = &u.error {
         body = body.child(text(error.clone()).color(look.danger).wrap().w_full());
     }
-    body = if u.data.is_none() {
-        if u.busy {
-            body.child(label("Loading usage…", look).key("usage-loading"))
-        } else {
-            body
-        }
-    } else if u.metric == 2 {
-        body.child(limits(u, look))
-    } else {
-        overview(u, look, wide, body)
+    body = match &u.data {
+        None if u.busy => body.child(label("Loading usage…", look).key("usage-loading")),
+        None => body,
+        Some(data) if u.metric == 2 => body.child(limits(data, u, look)),
+        Some(_) => overview(u, look, wide, body),
     };
     col().w_full().grow(1.0).min_h(0.0).child(head).child(
         col()
@@ -386,11 +487,83 @@ pub fn view(state: &Library, look: &Look) -> El {
             .child(body),
     )
 }
-fn limits(u: &Usage, look: &Look) -> El {
-    let mut body = col().key("cliproxy-limits").w_full().gap(12.0);
-    let Some(data) = &u.data else {
-        return body.child(label("Loading Codex limits…", look));
+/// A countdown as the limit bars show it: days and hours, hours and minutes, or minutes.
+fn span(minutes: i64) -> String {
+    if minutes >= 1440 {
+        format!("{}d {}h", minutes / 1440, minutes % 1440 / 60)
+    } else if minutes >= 60 {
+        format!("{}h {}m", minutes / 60, minutes % 60)
+    } else {
+        format!("{minutes}m")
+    }
+}
+/// The account's banked free resets, worded as T3 Code words them, and the button that spends the
+/// one expiring soonest.
+fn reset_credits(credits: &ResetCredits, u: &Usage, now: OffsetDateTime, look: &Look) -> El {
+    let count = credits.available_count;
+    let noun = if count == 1 {
+        "reset credit"
+    } else {
+        "reset credits"
     };
+    let expires = credits
+        .next_expires_at
+        .as_deref()
+        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+        .map(|t| span((t - now).whole_minutes().max(0)));
+    let summary = match expires {
+        _ if count == 0 => "No reset credits banked".to_string(),
+        Some(expires) => format!("{count} {noun} banked · next expires in {expires}"),
+        None => format!("{count} {noun} banked"),
+    };
+    let mut card = row()
+        .key("usage-reset-credits")
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .center_y()
+        .flex_wrap()
+        .radius(size::RADIUS_LG - 2.0)
+        .border(1.0, look.line_hair)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(heading("Reset credits", look))
+                .child(label(summary, look).wrap().w_full()),
+        );
+    if credits.next_credit_id.is_some() {
+        let button = widgets::button_sm(
+            look,
+            "usage-use-reset",
+            if u.reset_busy {
+                "Resetting…"
+            } else {
+                "Use reset"
+            },
+            None,
+            widgets::Variant::Default,
+        );
+        card = card.child(if u.reset_busy || u.limits_busy {
+            widgets::disabled(button)
+        } else {
+            button.on_press(|s: &mut Library| s.request_reset_credit())
+        });
+    }
+    let mut block = col().w_full().gap(8.0).child(card);
+    if let Some(message) = &u.reset_message {
+        block = block.child(
+            caption(message.clone(), look)
+                .key("usage-reset-message")
+                .wrap()
+                .w_full(),
+        );
+    }
+    block
+}
+fn limits(data: &CliproxyUsageResponse, u: &Usage, look: &Look) -> El {
+    let mut body = col().key("cliproxy-limits").w_full().gap(12.0);
     if u.limits_busy && data.limits.is_none() {
         return body.child(label("Loading Codex limits…", look));
     }
@@ -456,15 +629,7 @@ fn limits(u: &Usage, look: &Look) -> El {
                 "On pace"
             }
         });
-        let resets = left.map(|m| {
-            if m >= 1440 {
-                format!("↻ {}d {}h", m / 1440, m % 1440 / 60)
-            } else if m >= 60 {
-                format!("↻ {}h {}m", m / 60, m % 60)
-            } else {
-                format!("↻ {m}m")
-            }
-        });
+        let resets = left.map(|m| format!("↻ {}", span(m)));
         let mut bar = row()
             .key(format!("usage-limit-{}", window.id))
             .role("img")
@@ -550,6 +715,9 @@ fn limits(u: &Usage, look: &Look) -> El {
                 )
                 .child(bar),
         );
+    }
+    if let Some(credits) = &limits.reset_credits {
+        body = body.child(reset_credits(credits, u, now, look));
     }
     body.child(caption(
         format!(

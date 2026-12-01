@@ -10,6 +10,8 @@ use keyring::{Entry, Error};
 
 pub const SERVICE: &str = "dev-console";
 pub const ACCOUNT: &str = "vault-key";
+/// CLIProxyAPI's management key, which lets a reset credit clear the proxy's cooldown.
+pub const CLIPROXY_MANAGEMENT_ACCOUNT: &str = "cliproxy-management-key";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyringState {
@@ -21,6 +23,26 @@ pub enum KeyringState {
 
 fn entry() -> Result<Entry, Error> {
     Entry::new(SERVICE, ACCOUNT)
+}
+
+/// Another secret this application keeps under its own service, such as the proxy's management
+/// key. The same rules apply: a locked or missing provider is an error, never a `None`.
+pub fn read_secret(account: &str) -> Result<Option<String>, String> {
+    let entry = Entry::new(SERVICE, account).map_err(|e| describe(&e.to_string()))?;
+    match entry.get_password() {
+        Ok(secret) => Ok(Some(secret)),
+        Err(Error::NoEntry) => Ok(None),
+        Err(Error::NoStorageAccess(_)) | Err(Error::NoDefaultStore) => {
+            Err("the keyring is locked or unavailable".into())
+        }
+        Err(error) => Err(describe(&error.to_string())),
+    }
+}
+
+pub fn write_secret(account: &str, secret: &str) -> Result<(), String> {
+    Entry::new(SERVICE, account)
+        .and_then(|entry| entry.set_password(secret))
+        .map_err(|e| describe(&e.to_string()))
 }
 
 /// Cheap probe used for the vault status report. Initialising the store is what detects a
@@ -39,15 +61,7 @@ pub fn is_available() -> bool {
 /// The credential, or `None` when nothing has been stored yet. A locked or missing provider
 /// is an error, never a `None`, so callers cannot accidentally treat it as "first run".
 pub fn read_key() -> Result<Option<String>, String> {
-    let entry = entry().map_err(|e| describe(&e.to_string()))?;
-    match entry.get_password() {
-        Ok(secret) => Ok(Some(secret)),
-        Err(Error::NoEntry) => Ok(None),
-        Err(Error::NoStorageAccess(_)) | Err(Error::NoDefaultStore) => {
-            Err("the keyring is locked or unavailable".into())
-        }
-        Err(error) => Err(describe(&error.to_string())),
-    }
+    read_secret(ACCOUNT)
 }
 
 pub fn write_key(secret: &str) -> Result<(), String> {
