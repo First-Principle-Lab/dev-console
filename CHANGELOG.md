@@ -5,6 +5,8 @@ Every release of Dev Console, newest first. Each version matches a GitHub releas
 
 ## Unreleased
 
+## 0.0.16 — 2026-12-01
+
 ### Added
 
 - Show the Codex account's banked free reset credits on the CLI Proxy Limits tab, with when the next one expires, and spend one with **Use reset** after a confirmation. It redeems the credit the way T3 Code does, so pressing the same credit in both apps never spends two, and then clears CLIProxyAPI's cooldown for the account so the proxy routes to it again at once.
