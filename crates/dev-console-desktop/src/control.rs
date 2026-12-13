@@ -667,25 +667,48 @@ pub fn run_cliproxy(command: CliproxyCommand) -> AppResult<i32> {
     }
     let management = cliproxy::check_proxy_management();
     match &management {
-        Ok(account) => println!("Proxy management: ready ({account} is listed)"),
+        Ok(accounts) if accounts.len() == 1 => {
+            println!("Proxy management: ready ({} is listed)", accounts[0]);
+        }
+        Ok(accounts) => {
+            println!(
+                "Proxy management: ready ({} accounts listed: {})",
+                accounts.len(),
+                accounts.join(", ")
+            );
+        }
         Err(error) => println!("Proxy management: {error}"),
     }
     let limits = cliproxy::cliproxy_limits();
-    match (&limits.limits, &limits.limits_error) {
-        (Some(limits), _) => match &limits.reset_credits {
-            Some(credits) => println!(
-                "Reset credits: {} banked{}",
-                credits.available_count,
-                credits
-                    .next_expires_at
-                    .as_deref()
-                    .map(|at| format!(", next expires {at}"))
-                    .unwrap_or_default()
-            ),
-            None => println!("Reset credits: the credit list could not be read"),
-        },
-        (None, Some(error)) => println!("Reset credits: {error}"),
-        (None, None) => println!("Reset credits: Codex reports no limits"),
+    if let Some(error) = &limits.limits_error {
+        println!("Reset credits: {error}");
+    } else if limits.accounts.is_empty() {
+        println!("Reset credits: Codex reports no accounts");
+    } else {
+        for entry in &limits.accounts {
+            let label = entry
+                .account
+                .email
+                .as_deref()
+                .or(entry.account.id.as_deref())
+                .unwrap_or("unknown");
+            match (&entry.limits, &entry.limits_error) {
+                (Some(limits), _) => match &limits.reset_credits {
+                    Some(credits) => println!(
+                        "Reset credits ({label}): {} banked{}",
+                        credits.available_count,
+                        credits
+                            .next_expires_at
+                            .as_deref()
+                            .map(|at| format!(", next expires {at}"))
+                            .unwrap_or_default()
+                    ),
+                    None => println!("Reset credits ({label}): the credit list could not be read"),
+                },
+                (None, Some(error)) => println!("Reset credits ({label}): {error}"),
+                (None, None) => println!("Reset credits ({label}): Codex reports no limits"),
+            }
+        }
     }
     Ok(if management.is_ok() { 0 } else { 1 })
 }

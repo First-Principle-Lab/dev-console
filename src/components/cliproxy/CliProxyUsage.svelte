@@ -193,10 +193,10 @@
   {:else if error}
     <p class="notice error" data-testid="cliproxy-error">{error}</p>
   {:else if showingLimits}
-    <UsageLimitsView limits={data?.limits ?? null} error={data?.limitsError ?? null} now={limitsNow} />
+    <UsageLimitsView accounts={data?.accounts ?? []} error={data?.limitsError ?? null} now={limitsNow} />
   {:else}
     <div class="overview" data-testid="cliproxy-overview">
-      <p class="sub dim">Codex sessions run through the proxy on this machine, whichever proxy account served them · API-equivalent estimate, not a subscription bill. Limits are the signed-in account's.</p>
+      <p class="sub dim">Codex sessions run through the proxy on this machine, whichever proxy account served them · API-equivalent estimate, not a subscription bill. Limits show every connected proxy account.</p>
       <section class="grid">
         <div class="left">
           <div class="figure-block">

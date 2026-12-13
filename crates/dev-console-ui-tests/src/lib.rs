@@ -423,34 +423,75 @@ pub fn usage_fixture() -> dev_console_core::cliproxy::CliproxyUsageResponse {
     use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
     let now = OffsetDateTime::now_utc();
     CliproxyUsageResponse {
-        account: Account {
-            email: Some("synthetic@example.com".into()),
-            plan: Some("plus".into()),
-        },
+        accounts: vec![
+            AccountLimits {
+                account: Account {
+                    id: Some("codex-synthetic-1.json".into()),
+                    email: Some("synthetic@example.com".into()),
+                    plan: Some("plus".into()),
+                },
+                limits_error: None,
+                limits: Some(LimitLimits {
+                    checked_at: now.format(&Rfc3339).unwrap(),
+                    plan: Some("Plus".into()),
+                    reset_credits: None,
+                    windows: vec![
+                        LimitWindow {
+                            id: "session".into(),
+                            kind: "session".into(),
+                            label: "Session".into(),
+                            used_percent: 34.0,
+                            window_duration_mins: Some(300),
+                            resets_at: Some(
+                                (now + Duration::minutes(205)).format(&Rfc3339).unwrap(),
+                            ),
+                        },
+                        LimitWindow {
+                            id: "weekly".into(),
+                            kind: "weekly".into(),
+                            label: "Weekly".into(),
+                            used_percent: 9.0,
+                            window_duration_mins: Some(10080),
+                            resets_at: Some((now + Duration::days(5)).format(&Rfc3339).unwrap()),
+                        },
+                    ],
+                }),
+            },
+            AccountLimits {
+                account: Account {
+                    id: Some("codex-synthetic-2.json".into()),
+                    email: Some("second@example.com".into()),
+                    plan: Some("plus".into()),
+                },
+                limits_error: None,
+                limits: Some(LimitLimits {
+                    checked_at: now.format(&Rfc3339).unwrap(),
+                    plan: Some("Plus".into()),
+                    reset_credits: None,
+                    windows: vec![
+                        LimitWindow {
+                            id: "session".into(),
+                            kind: "session".into(),
+                            label: "Session".into(),
+                            used_percent: 12.0,
+                            window_duration_mins: Some(300),
+                            resets_at: Some(
+                                (now + Duration::minutes(180)).format(&Rfc3339).unwrap(),
+                            ),
+                        },
+                        LimitWindow {
+                            id: "weekly".into(),
+                            kind: "weekly".into(),
+                            label: "Weekly".into(),
+                            used_percent: 25.0,
+                            window_duration_mins: Some(10080),
+                            resets_at: Some((now + Duration::days(4)).format(&Rfc3339).unwrap()),
+                        },
+                    ],
+                }),
+            },
+        ],
         limits_error: None,
-        limits: Some(LimitLimits {
-            checked_at: now.format(&Rfc3339).unwrap(),
-            plan: Some("Plus".into()),
-            reset_credits: None,
-            windows: vec![
-                LimitWindow {
-                    id: "session".into(),
-                    kind: "session".into(),
-                    label: "Session".into(),
-                    used_percent: 34.0,
-                    window_duration_mins: Some(300),
-                    resets_at: Some((now + Duration::minutes(205)).format(&Rfc3339).unwrap()),
-                },
-                LimitWindow {
-                    id: "weekly".into(),
-                    kind: "weekly".into(),
-                    label: "Weekly".into(),
-                    used_percent: 9.0,
-                    window_duration_mins: Some(10080),
-                    resets_at: Some((now + Duration::days(5)).format(&Rfc3339).unwrap()),
-                },
-            ],
-        }),
         records: (0..7)
             .map(|i| UsageRecord {
                 ts: (now - Duration::hours(i * 24 + 1))

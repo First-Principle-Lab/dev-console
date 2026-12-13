@@ -150,19 +150,18 @@ mod usage_refresh {
     use super::*;
     use crate::library::usage::Sources;
     use dev_console_core::cliproxy::{
-        Account, CliproxyLimits, CliproxyUsageResponse, ResetCreditOutcome, ResetCreditResult,
-        ResetCredits, UsageRecord,
+        Account, AccountLimits, CliproxyLimits, CliproxyUsageResponse, ResetCreditOutcome,
+        ResetCreditResult, ResetCredits, UsageRecord,
     };
     use dev_console_core::error::AppResult;
 
-    fn no_redeem(_: &str) -> AppResult<ResetCreditResult> {
+    fn no_redeem(_: &str, _: &str) -> AppResult<ResetCreditResult> {
         panic!("a test that never confirms a reset spent a credit")
     }
 
     fn history(session: &str) -> CliproxyUsageResponse {
         CliproxyUsageResponse {
-            account: Account::default(),
-            limits: None,
+            accounts: Vec::new(),
             limits_error: None,
             records: vec![UsageRecord {
                 ts: "2026-11-12T10:00:00Z".into(),
@@ -177,16 +176,28 @@ mod usage_refresh {
         }
     }
 
+    fn account_limits(id: &str, email: &str) -> AccountLimits {
+        AccountLimits {
+            account: Account {
+                id: Some(id.into()),
+                email: Some(email.into()),
+                plan: Some("plus".into()),
+            },
+            limits: Some(dev_console_core::cliproxy::LimitLimits {
+                checked_at: "2026-11-12T10:00:00Z".into(),
+                plan: Some("plus".into()),
+                windows: Vec::new(),
+                reset_credits: None,
+            }),
+            limits_error: None,
+        }
+    }
+
     fn limits(email: &str) -> CliproxyLimits {
-        let mut data = history("synthetic-limits");
-        data.account.email = Some(email.into());
-        data.limits = Some(dev_console_core::cliproxy::LimitLimits {
-            checked_at: "2026-11-12T10:00:00Z".into(),
-            plan: Some("plus".into()),
-            windows: Vec::new(),
-            reset_credits: None,
-        });
-        data.limits_snapshot()
+        CliproxyLimits {
+            accounts: vec![account_limits("codex-primary.json", email)],
+            limits_error: None,
+        }
     }
 
     fn email(library: &Library) -> Option<String> {
@@ -194,7 +205,8 @@ mod usage_refresh {
             .usage
             .data
             .as_ref()
-            .and_then(|data| data.account.email.clone())
+            .and_then(|data| data.accounts.first())
+            .and_then(|entry| entry.account.email.clone())
     }
 
     #[test]
@@ -217,13 +229,15 @@ mod usage_refresh {
         assert!(queue.step(&mut library), "the history answer lands");
         let data = library.usage.data.as_ref().expect("history lands first");
         assert_eq!(data.records[0].session, "synthetic-local");
-        assert!(data.limits.is_none(), "limits are still pending");
+        assert!(data.accounts.is_empty(), "limits are still pending");
         assert!(!library.usage.busy);
         assert!(library.usage.limits_busy);
         assert!(queue.step(&mut library), "the limits answer lands next");
         assert!(!library.usage.limits_busy);
         assert_eq!(email(&library).as_deref(), Some("synthetic@example.com"));
-        assert!(library.usage.data.as_ref().unwrap().limits.is_some());
+        assert!(library.usage.data.as_ref().unwrap().accounts[0]
+            .limits
+            .is_some());
     }
 
     #[test]
@@ -328,15 +342,18 @@ mod usage_refresh {
         assert_eq!(ONLINE.load(Ordering::SeqCst), 1);
         let data = library.usage.data.as_ref().unwrap();
         assert_eq!(data.records[0].session, "synthetic-kept");
-        assert_eq!(data.account.email.as_deref(), Some("refreshed@example.com"));
+        assert_eq!(
+            data.accounts[0].account.email.as_deref(),
+            Some("refreshed@example.com")
+        );
         assert!(!library.usage.limits_busy);
     }
 
     #[test]
-    fn a_reset_spends_the_confirmed_credit_and_rereads_the_limits() {
+    fn a_reset_spends_the_confirmed_credit_for_the_chosen_account_and_rereads_limits() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Mutex;
-        static REDEEMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static REDEEMED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
         static ONLINE: AtomicUsize = AtomicUsize::new(0);
         fn local(_: Option<String>, _: Option<String>) -> AppResult<CliproxyUsageResponse> {
             Ok(history("synthetic-local"))
@@ -345,8 +362,11 @@ mod usage_refresh {
             ONLINE.fetch_add(1, Ordering::SeqCst);
             limits("synthetic@example.com")
         }
-        fn redeem(credit_id: &str) -> AppResult<ResetCreditResult> {
-            REDEEMED.lock().unwrap().push(credit_id.to_string());
+        fn redeem(account_id: &str, credit_id: &str) -> AppResult<ResetCreditResult> {
+            REDEEMED
+                .lock()
+                .unwrap()
+                .push((account_id.to_string(), credit_id.to_string()));
             Ok(ResetCreditResult {
                 outcome: ResetCreditOutcome::Reset,
                 warning: None,
@@ -359,15 +379,22 @@ mod usage_refresh {
             redeem,
         };
         let mut data = history("synthetic-local");
-        data.limits = limits("synthetic@example.com").limits;
-        data.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
-            available_count: 2,
-            next_credit_id: Some("synthetic-credit".into()),
+        let mut first = account_limits("codex-first.json", "first@example.com");
+        first.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
+            available_count: 1,
+            next_credit_id: Some("credit-first".into()),
             next_expires_at: None,
         });
+        let mut second = account_limits("codex-second.json", "second@example.com");
+        second.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
+            available_count: 2,
+            next_credit_id: Some("credit-second".into()),
+            next_expires_at: None,
+        });
+        data.accounts = vec![first, second];
         library.usage.data = Some(data);
 
-        library.request_reset_credit();
+        library.request_reset_credit(1);
         library.cancel_reset_credit();
         library.confirm_reset_credit();
         assert!(
@@ -375,19 +402,28 @@ mod usage_refresh {
             "a cancelled confirmation spent a credit"
         );
 
-        library.request_reset_credit();
-        assert_eq!(
-            library.usage.pending_reset.as_deref(),
-            Some("synthetic-credit")
-        );
+        library.request_reset_credit(1);
+        let pending = library
+            .usage
+            .pending_reset
+            .as_ref()
+            .expect("pending reset set");
+        assert_eq!(pending.account_id, "codex-second.json");
+        assert_eq!(pending.credit_id, "credit-second");
         library.confirm_reset_credit();
         assert!(library.usage.reset_busy && library.usage.pending_reset.is_none());
         queue.flush(&mut library);
-        assert_eq!(*REDEEMED.lock().unwrap(), ["synthetic-credit"]);
+        assert_eq!(
+            *REDEEMED.lock().unwrap(),
+            [("codex-second.json".to_string(), "credit-second".to_string())]
+        );
         assert!(!library.usage.reset_busy);
         assert_eq!(
-            library.usage.reset_message.as_deref(),
-            Some("Reset applied. Your windows have cleared.")
+            library.usage.reset_message,
+            Some((
+                "codex-second.json".to_string(),
+                "Reset applied. Your windows have cleared.".to_string()
+            ))
         );
         assert_eq!(
             ONLINE.load(Ordering::SeqCst),
@@ -400,14 +436,15 @@ mod usage_refresh {
     fn no_listed_credit_means_no_confirmation() {
         let (_fixture, mut library, _queue) = library();
         let mut data = history("synthetic-local");
-        data.limits = limits("synthetic@example.com").limits;
-        data.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
+        let mut account = account_limits("codex-first.json", "synthetic@example.com");
+        account.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
             available_count: 0,
             next_credit_id: None,
             next_expires_at: None,
         });
+        data.accounts = vec![account];
         library.usage.data = Some(data);
-        library.request_reset_credit();
+        library.request_reset_credit(0);
         assert!(library.usage.pending_reset.is_none());
     }
 }

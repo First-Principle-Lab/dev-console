@@ -3,9 +3,10 @@
 //! Two data sources, both local-first:
 //!
 //!   1. the ChatGPT/Codex backend (`https://chatgpt.com/backend-api/wham/usage`), called with the
-//!      OAuth access token CLIProxyAPI already stores under `~/.cli-proxy-api/codex-*.json` - the
+//!      OAuth access tokens CLIProxyAPI already stores under `~/.cli-proxy-api/codex-*.json` - the
 //!      same upstream T3 Code reads rate limits from, and the same credentials the user's proxy
-//!      routes through. The account's banked reset credits, and their expiries, come from
+//!      routes through. Every non-disabled Codex account in that folder is read and shown by
+//!      default. Each account's banked reset credits, and their expiries, come from
 //!      `/wham/rate-limit-reset-credits`, read the way T3 Code reads them;
 //!   2. the Codex CLI's own session transcripts (`~/.codex/sessions/**/*.jsonl`), whose
 //!      `token_usage_record` events carry per-response token counts. These feed the cost and token
@@ -57,32 +58,39 @@ const PROXY_PROVIDER: &str = "cliproxy";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CliproxyUsageResponse {
-    pub account: Account,
-    pub limits: Option<LimitLimits>,
+    /// Every connected Codex account under `~/.cli-proxy-api`, each with its own limits and error.
+    pub accounts: Vec<AccountLimits>,
+    /// Set when accounts themselves could not be discovered (for example no auth files exist).
     pub limits_error: Option<String>,
     pub records: Vec<UsageRecord>,
 }
 
 impl CliproxyUsageResponse {
-    /// The account and limits half, without the local history.
+    /// The accounts and limits half, without the local history.
     pub fn limits_snapshot(&self) -> CliproxyLimits {
         CliproxyLimits {
-            account: self.account.clone(),
-            limits: self.limits.clone(),
+            accounts: self.accounts.clone(),
             limits_error: self.limits_error.clone(),
         }
     }
 
     pub fn apply_limits(&mut self, limits: CliproxyLimits) {
-        self.account = limits.account;
-        self.limits = limits.limits;
+        self.accounts = limits.accounts;
         self.limits_error = limits.limits_error;
     }
 }
 
-/// The signed-in account and its subscription limits, read without scanning transcripts.
-#[derive(Debug, Clone)]
+/// Every connected Codex account and its subscription limits, read without scanning transcripts.
+#[derive(Debug, Clone, Default)]
 pub struct CliproxyLimits {
+    pub accounts: Vec<AccountLimits>,
+    pub limits_error: Option<String>,
+}
+
+/// One connected Codex account's limits and independent error state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountLimits {
     pub account: Account,
     pub limits: Option<LimitLimits>,
     pub limits_error: Option<String>,
@@ -91,6 +99,9 @@ pub struct CliproxyLimits {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
+    /// The auth file name CLIProxyAPI uses as the account id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub email: Option<String>,
     pub plan: Option<String>,
 }
@@ -215,29 +226,51 @@ struct CodexAuth {
     plan: Option<String>,
 }
 
-/// The first non-disabled `codex-*.json` auth file under `~/.cli-proxy-api`.
-fn read_codex_auth() -> AppResult<CodexAuth> {
-    let dir = home()?.join(".cli-proxy-api");
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(&dir)
+impl CodexAuth {
+    fn to_account(&self) -> Account {
+        Account {
+            id: Some(self.id.clone()),
+            email: self.email.clone(),
+            plan: self.plan.clone(),
+        }
+    }
+}
+
+/// Every non-disabled Codex auth file under `~/.cli-proxy-api`.
+fn read_codex_auths() -> AppResult<Vec<CodexAuth>> {
+    read_codex_auths_in(&home()?.join(".cli-proxy-api"))
+}
+
+fn read_codex_auths_in(dir: &Path) -> AppResult<Vec<CodexAuth>> {
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|error| AppError::Other(format!("cannot list {}: {error}", dir.display())))?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
-            let name = path
-                .file_name()
+            path.file_name()
                 .and_then(|name| name.to_str())
-                .unwrap_or_default();
-            name.starts_with("codex-") && name.ends_with(".json")
+                .is_some_and(|name| name.ends_with(".json"))
         })
         .collect();
     candidates.sort();
+    let mut auths = Vec::new();
     for path in candidates {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
         let Ok(value) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
+        let is_codex = match value.get("type").and_then(Value::as_str) {
+            Some(kind) => kind == "codex",
+            None => name.starts_with("codex-"),
+        };
+        if !is_codex {
+            continue;
+        }
         if value.get("disabled").and_then(Value::as_bool) == Some(true) {
             continue;
         }
@@ -247,12 +280,8 @@ fn read_codex_auth() -> AppResult<CodexAuth> {
         if token.is_empty() {
             continue;
         }
-        return Ok(CodexAuth {
-            id: path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .to_string(),
+        auths.push(CodexAuth {
+            id: name.to_string(),
             access_token: token.to_string(),
             account_id: value
                 .get("account_id")
@@ -268,9 +297,35 @@ fn read_codex_auth() -> AppResult<CodexAuth> {
                 .map(str::to_string),
         });
     }
-    Err(AppError::Other(
-        "no Codex auth file in ~/.cli-proxy-api; sign in through the proxy first".to_string(),
-    ))
+    if auths.is_empty() {
+        return Err(AppError::Other(
+            "no Codex auth file in ~/.cli-proxy-api; sign in through the proxy first".to_string(),
+        ));
+    }
+    auths.sort_by(|left, right| {
+        (
+            left.email.is_none(),
+            left.email.as_deref().unwrap_or_default().to_lowercase(),
+            &left.id,
+        )
+            .cmp(&(
+                right.email.is_none(),
+                right.email.as_deref().unwrap_or_default().to_lowercase(),
+                &right.id,
+            ))
+    });
+    Ok(auths)
+}
+
+fn read_codex_auth_by_id(account_id: &str) -> AppResult<CodexAuth> {
+    read_codex_auths()?
+        .into_iter()
+        .find(|auth| auth.id == account_id)
+        .ok_or_else(|| {
+            AppError::Other(format!(
+                "Codex auth file {account_id} is no longer in ~/.cli-proxy-api"
+            ))
+        })
 }
 
 /// GET through curl, returning (status, body). curl is a hard dependency of the
@@ -546,19 +601,25 @@ fn clear_proxy_cooldown(auth: &CodexAuth) -> Result<(), String> {
 }
 
 /// Whether a reset can also clear the proxy's cooldown: the key is stored, the proxy accepts it,
-/// and it lists the account Dev Console reads. Answers the account's file name.
-pub fn check_proxy_management() -> Result<String, String> {
-    let auth = read_codex_auth().map_err(|error| error.to_string())?;
+/// and it lists every Codex account Dev Console reads. Answers the accounts' file names.
+pub fn check_proxy_management() -> Result<Vec<String>, String> {
+    let auths = read_codex_auths().map_err(|error| error.to_string())?;
     let files = management("auth-files", &stored_management_key()?, None)?;
-    proxy_auth_index(&files, &auth.id)
-        .map(|_| auth.id.clone())
-        .ok_or_else(|| format!("the proxy does not list {}", auth.id))
+    let missing: Vec<&str> = auths
+        .iter()
+        .filter(|auth| proxy_auth_index(&files, &auth.id).is_none())
+        .map(|auth| auth.id.as_str())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!("the proxy does not list {}", missing.join(", ")));
+    }
+    Ok(auths.into_iter().map(|auth| auth.id).collect())
 }
 
-/// Spends one listed reset credit on the ChatGPT backend, then, when the account's limits were
-/// cleared, clears the proxy's cooldown for it.
-pub fn redeem_reset_credit(credit_id: &str) -> AppResult<ResetCreditResult> {
-    let auth = read_codex_auth()?;
+/// Spends one listed reset credit on the ChatGPT backend for `account_id`, then, when the
+/// account's limits were cleared, clears the proxy's cooldown for it.
+pub fn redeem_reset_credit(account_id: &str, credit_id: &str) -> AppResult<ResetCreditResult> {
+    let auth = read_codex_auth_by_id(account_id)?;
     let account = auth.account_id.as_deref().unwrap_or(&auth.id);
     let body = serde_json::json!({
         "redeem_request_id": redeem_request_id(account, credit_id),
@@ -800,24 +861,51 @@ pub fn cliproxy_usage(
     Ok(usage)
 }
 
-/// Account and subscription limits only; never scans session transcripts.
-pub fn cliproxy_limits() -> CliproxyLimits {
-    let auth = read_codex_auth();
-    let limits = match &auth {
-        Ok(auth) => fetch_limits(auth),
-        Err(error) => Err(error.to_string()),
-    };
+fn fetch_account_limits(auth: &CodexAuth) -> AccountLimits {
+    let limits = fetch_limits(auth);
     let limits_error = limits
         .as_ref()
         .err()
         .map(|message| format!("Codex limits: {message}"));
-    CliproxyLimits {
-        account: Account {
-            email: auth.as_ref().ok().and_then(|a| a.email.clone()),
-            plan: auth.as_ref().ok().and_then(|a| a.plan.clone()),
-        },
+    AccountLimits {
+        account: auth.to_account(),
         limits: limits.ok(),
         limits_error,
+    }
+}
+
+/// Connected accounts and their subscription limits only; never scans session transcripts.
+pub fn cliproxy_limits() -> CliproxyLimits {
+    let auths = match read_codex_auths() {
+        Ok(auths) => auths,
+        Err(error) => {
+            return CliproxyLimits {
+                accounts: Vec::new(),
+                limits_error: Some(format!("Codex limits: {error}")),
+            };
+        }
+    };
+    let accounts = std::thread::scope(|scope| {
+        let handles: Vec<_> = auths
+            .iter()
+            .map(|auth| scope.spawn(|| fetch_account_limits(auth)))
+            .collect();
+        handles
+            .into_iter()
+            .zip(&auths)
+            .map(|(handle, auth)| match handle.join() {
+                Ok(entry) => entry,
+                Err(_) => AccountLimits {
+                    account: auth.to_account(),
+                    limits: None,
+                    limits_error: Some("Codex limits: account check failed unexpectedly".into()),
+                },
+            })
+            .collect()
+    });
+    CliproxyLimits {
+        accounts,
+        limits_error: None,
     }
 }
 
@@ -853,8 +941,7 @@ pub fn cliproxy_local_usage(
     }
     records.sort_by(|a, b| a.ts.cmp(&b.ts));
     Ok(CliproxyUsageResponse {
-        account: Account::default(),
-        limits: None,
+        accounts: Vec::new(),
         limits_error: None,
         records,
     })
@@ -937,27 +1024,124 @@ mod tests {
     #[test]
     fn limits_merge_into_history_without_dropping_either_half() {
         let mut usage = CliproxyUsageResponse {
-            account: Account::default(),
-            limits: None,
+            accounts: Vec::new(),
             limits_error: None,
             records: Vec::new(),
         };
         usage.apply_limits(CliproxyLimits {
-            account: Account {
-                email: Some("synthetic@example.com".into()),
-                plan: Some("plus".into()),
-            },
-            limits: None,
-            limits_error: Some("synthetic timeout".into()),
+            accounts: vec![
+                AccountLimits {
+                    account: Account {
+                        id: Some("codex-1.json".into()),
+                        email: Some("first@example.com".into()),
+                        plan: Some("plus".into()),
+                    },
+                    limits: None,
+                    limits_error: Some("synthetic timeout".into()),
+                },
+                AccountLimits {
+                    account: Account {
+                        id: Some("codex-2.json".into()),
+                        email: Some("second@example.com".into()),
+                        plan: Some("pro".into()),
+                    },
+                    limits: None,
+                    limits_error: None,
+                },
+            ],
+            limits_error: None,
         });
+        assert_eq!(usage.accounts.len(), 2);
         assert_eq!(
-            usage.account.email.as_deref(),
-            Some("synthetic@example.com")
+            usage.accounts[0].account.email.as_deref(),
+            Some("first@example.com")
         );
-        assert_eq!(usage.limits_error.as_deref(), Some("synthetic timeout"));
+        assert_eq!(
+            usage.accounts[0].limits_error.as_deref(),
+            Some("synthetic timeout")
+        );
         let kept = usage.limits_snapshot();
-        assert_eq!(kept.account.plan.as_deref(), Some("plus"));
-        assert_eq!(kept.limits_error.as_deref(), Some("synthetic timeout"));
+        assert_eq!(kept.accounts.len(), 2);
+        assert_eq!(kept.accounts[1].account.plan.as_deref(), Some("pro"));
+        assert_eq!(
+            kept.accounts[0].limits_error.as_deref(),
+            Some("synthetic timeout")
+        );
+    }
+
+    #[test]
+    fn reads_all_enabled_codex_auth_files_sorted_by_email() {
+        let dir = tempfile::tempdir().unwrap();
+        // Second alphabetically by filename, first by email.
+        std::fs::write(
+            dir.path().join("codex-zzz-alpha.json"),
+            json!({
+                "type": "codex",
+                "disabled": false,
+                "access_token": "synthetic-token-alpha",
+                "account_id": "acct-alpha",
+                "email": "alpha@example.com",
+                "plan_type": "plus"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // First alphabetically by filename, second by email.
+        std::fs::write(
+            dir.path().join("codex-aaa-beta.json"),
+            json!({
+                "type": "codex",
+                "disabled": false,
+                "access_token": "synthetic-token-beta",
+                "account_id": "acct-beta",
+                "email": "Beta@example.com",
+                "plan_type": "pro"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Disabled account, empty token, non-codex provider and lock files are ignored.
+        std::fs::write(
+            dir.path().join("codex-disabled.json"),
+            json!({
+                "type": "codex",
+                "disabled": true,
+                "access_token": "synthetic-token-disabled",
+                "email": "disabled@example.com"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("codex-empty.json"),
+            json!({
+                "type": "codex",
+                "disabled": false,
+                "access_token": "",
+                "email": "empty@example.com"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("claude-other.json"),
+            json!({
+                "type": "claude",
+                "disabled": false,
+                "access_token": "synthetic-token-claude",
+                "email": "claude@example.com"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("codex-aaa-beta.json.lock"), "").unwrap();
+
+        let auths = read_codex_auths_in(dir.path()).unwrap();
+        assert_eq!(auths.len(), 2);
+        assert_eq!(auths[0].id, "codex-zzz-alpha.json");
+        assert_eq!(auths[0].email.as_deref(), Some("alpha@example.com"));
+        assert_eq!(auths[1].id, "codex-aaa-beta.json");
+        assert_eq!(auths[1].email.as_deref(), Some("Beta@example.com"));
     }
     #[test]
     fn maps_windows_without_inventing_reset_times() {

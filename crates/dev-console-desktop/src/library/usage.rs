@@ -6,8 +6,8 @@ use crate::{
     widgets,
 };
 use dev_console_core::cliproxy::{
-    CliproxyLimits, CliproxyUsageResponse, ResetCreditOutcome, ResetCreditResult, ResetCredits,
-    UsageRecord,
+    AccountLimits, CliproxyLimits, CliproxyUsageResponse, ResetCreditOutcome, ResetCreditResult,
+    ResetCredits, UsageRecord,
 };
 use dev_console_core::error::AppResult;
 use rune::{col, el, row, text, El, ScrollSpec};
@@ -21,7 +21,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 pub struct Sources {
     pub local: fn(Option<String>, Option<String>) -> AppResult<CliproxyUsageResponse>,
     pub limits: fn() -> CliproxyLimits,
-    pub redeem: fn(&str) -> AppResult<ResetCreditResult>,
+    pub redeem: fn(&str, &str) -> AppResult<ResetCreditResult>,
 }
 
 impl Default for Sources {
@@ -32,6 +32,14 @@ impl Default for Sources {
             redeem: dev_console_core::cliproxy::redeem_reset_credit,
         }
     }
+}
+
+/// The account and credit awaiting confirmation before a reset is spent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingReset {
+    pub account_id: String,
+    pub account_label: Option<String>,
+    pub credit_id: String,
 }
 
 #[derive(Default)]
@@ -46,10 +54,12 @@ pub struct Usage {
     pub error: Option<String>,
     /// A reset credit is being spent.
     pub reset_busy: bool,
-    /// The credit the on-screen confirmation would spend.
-    pub pending_reset: Option<String>,
-    /// What the last reset did, or why it failed.
-    pub reset_message: Option<String>,
+    /// The account whose reset credit is currently being redeemed.
+    pub reset_busy_account: Option<String>,
+    /// The account and credit the on-screen confirmation would spend.
+    pub pending_reset: Option<PendingReset>,
+    /// What the last reset did, or why it failed, paired with the account id it targeted.
+    pub reset_message: Option<(String, String)>,
     /// The chart period under the pointer, and the plot width that maps the pointer onto it.
     pub hover: Option<usize>,
     plot_w: f32,
@@ -120,7 +130,7 @@ impl Library {
             },
         );
     }
-    /// Re-reads only the signed-in account's limits, leaving the loaded history alone.
+    /// Re-reads only the connected accounts' limits, leaving the loaded history alone.
     pub fn refresh_limits(&mut self) {
         let sources = self.usage_sources;
         self.usage.serial += 1;
@@ -141,17 +151,39 @@ impl Library {
             },
         );
     }
-    /// Asks before spending the next credit: the reset cannot be undone.
-    pub fn request_reset_credit(&mut self) {
-        let next = self
+    /// Asks before spending the next credit for `account_index`: the reset cannot be undone.
+    pub fn request_reset_credit(&mut self, account_index: usize) {
+        let pending = self
             .usage
             .data
             .as_ref()
-            .and_then(|data| data.limits.as_ref())
-            .and_then(|limits| limits.reset_credits.as_ref())
-            .and_then(|credits| credits.next_credit_id.clone());
-        if next.is_some() && !self.usage.reset_busy {
-            self.usage.pending_reset = next;
+            .and_then(|data| data.accounts.get(account_index))
+            .and_then(|entry| {
+                let credit_id = entry
+                    .limits
+                    .as_ref()?
+                    .reset_credits
+                    .as_ref()?
+                    .next_credit_id
+                    .clone()?;
+                let account_id = entry
+                    .account
+                    .id
+                    .clone()
+                    .or_else(|| entry.account.email.clone())?;
+                let account_label = entry
+                    .account
+                    .email
+                    .clone()
+                    .or_else(|| entry.account.id.clone());
+                Some(PendingReset {
+                    account_id,
+                    account_label,
+                    credit_id,
+                })
+            });
+        if pending.is_some() && !self.usage.reset_busy {
+            self.usage.pending_reset = pending;
         }
     }
     pub fn cancel_reset_credit(&mut self) {
@@ -160,24 +192,30 @@ impl Library {
     /// Spends the confirmed credit, then re-reads the limits so the cleared windows and the new
     /// count show. The message is the backend's outcome, not an assumption that the reset worked.
     pub fn confirm_reset_credit(&mut self) {
-        let Some(credit_id) = self.usage.pending_reset.take() else {
+        let Some(pending) = self.usage.pending_reset.take() else {
             return;
         };
         self.usage.reset_busy = true;
+        self.usage.reset_busy_account = Some(pending.account_id.clone());
         self.usage.reset_message = None;
         let sources = self.usage_sources;
+        let account_id = pending.account_id;
+        let credit_id = pending.credit_id;
+        let target = account_id.clone();
         self.exec().clone().run(
             self,
-            move || (sources.redeem)(&credit_id),
+            move || (sources.redeem)(&account_id, &credit_id),
             move |state, result| {
                 state.usage.reset_busy = false;
-                state.usage.reset_message = Some(match result {
+                state.usage.reset_busy_account = None;
+                let message = match result {
                     Ok(result) => match result.warning {
                         Some(warning) => format!("{} {warning}", reset_sentence(result.outcome)),
                         None => reset_sentence(result.outcome).to_string(),
                     },
                     Err(error) => format!("Could not use the reset: {error}"),
-                });
+                };
+                state.usage.reset_message = Some((target, message));
                 state.refresh_limits();
             },
         );
@@ -497,9 +535,16 @@ fn span(minutes: i64) -> String {
         format!("{minutes}m")
     }
 }
-/// The account's banked free resets, worded as T3 Code words them, and the button that spends the
+/// One account's banked free resets, worded as T3 Code words them, and the button that spends the
 /// one expiring soonest.
-fn reset_credits(credits: &ResetCredits, u: &Usage, now: OffsetDateTime, look: &Look) -> El {
+fn reset_credits(
+    credits: &ResetCredits,
+    account_index: usize,
+    account_key: Option<&str>,
+    u: &Usage,
+    now: OffsetDateTime,
+    look: &Look,
+) -> El {
     let count = credits.available_count;
     let noun = if count == 1 {
         "reset credit"
@@ -516,8 +561,10 @@ fn reset_credits(credits: &ResetCredits, u: &Usage, now: OffsetDateTime, look: &
         Some(expires) => format!("{count} {noun} banked · next expires in {expires}"),
         None => format!("{count} {noun} banked"),
     };
+    let resetting_this =
+        u.reset_busy && account_key.is_some() && u.reset_busy_account.as_deref() == account_key;
     let mut card = row()
-        .key("usage-reset-credits")
+        .key(format!("usage-reset-credits-{account_index}"))
         .w_full()
         .padding(16.0)
         .gap(12.0)
@@ -536,8 +583,8 @@ fn reset_credits(credits: &ResetCredits, u: &Usage, now: OffsetDateTime, look: &
     if credits.next_credit_id.is_some() {
         let button = widgets::button_sm(
             look,
-            "usage-use-reset",
-            if u.reset_busy {
+            format!("usage-use-reset-{account_index}"),
+            if resetting_this {
                 "Resetting…"
             } else {
                 "Use reset"
@@ -548,30 +595,44 @@ fn reset_credits(credits: &ResetCredits, u: &Usage, now: OffsetDateTime, look: &
         card = card.child(if u.reset_busy || u.limits_busy {
             widgets::disabled(button)
         } else {
-            button.on_press(|s: &mut Library| s.request_reset_credit())
+            button.on_press(move |s: &mut Library| s.request_reset_credit(account_index))
         });
     }
     let mut block = col().w_full().gap(8.0).child(card);
-    if let Some(message) = &u.reset_message {
-        block = block.child(
-            caption(message.clone(), look)
-                .key("usage-reset-message")
-                .wrap()
-                .w_full(),
-        );
+    if let Some((target, message)) = &u.reset_message {
+        if account_key == Some(target.as_str()) {
+            block = block.child(
+                caption(message.clone(), look)
+                    .key(format!("usage-reset-message-{account_index}"))
+                    .wrap()
+                    .w_full(),
+            );
+        }
     }
     block
 }
-fn limits(data: &CliproxyUsageResponse, u: &Usage, look: &Look) -> El {
-    let mut body = col().key("cliproxy-limits").w_full().gap(12.0);
-    if u.limits_busy && data.limits.is_none() {
-        return body.child(label("Loading Codex limits…", look));
+
+fn account_limits_section(
+    entry: &AccountLimits,
+    account_index: usize,
+    u: &Usage,
+    now: OffsetDateTime,
+    look: &Look,
+) -> El {
+    let mut section = col()
+        .key(format!("usage-account-section-{account_index}"))
+        .w_full()
+        .gap(12.0);
+    if account_index > 0 {
+        section = section
+            .pt(20.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], look.line_hair);
     }
-    let plan = data
+    let plan = entry
         .limits
         .as_ref()
         .and_then(|l| l.plan.as_deref())
-        .or(data.account.plan.as_deref())
+        .or(entry.account.plan.as_deref())
         .map(|p| {
             let mut c = p.chars();
             c.next()
@@ -586,28 +647,31 @@ fn limits(data: &CliproxyUsageResponse, u: &Usage, look: &Look) -> El {
         .child(heading("Codex", look))
         .child(caption(plan.unwrap_or_default(), look))
         .child(el().grow(1.0));
-    // The account the proxy signed in with: these limits are that account's.
-    if let Some(email) = &data.account.email {
+    let account_label = entry
+        .account
+        .email
+        .as_deref()
+        .or(entry.account.id.as_deref());
+    if let Some(identity) = account_label {
         title = title.child(
-            text(email.clone())
-                .key("usage-account")
-                .label(format!("Signed in as {email}"))
+            text(identity.to_string())
+                .key(format!("usage-account-{account_index}"))
+                .label(format!("Signed in as {identity}"))
                 .font(ts::SM)
                 .color(look.muted)
                 .truncate(),
         );
     }
-    body = body.child(title);
-    if let Some(error) = &data.limits_error {
-        return body.child(label(error, look).wrap().w_full());
+    section = section.child(title);
+    if let Some(error) = &entry.limits_error {
+        return section.child(label(error, look).wrap().w_full());
     }
-    let Some(limits) = &data.limits else {
-        return body.child(label("Codex reports no subscription limits.", look));
+    let Some(limits) = &entry.limits else {
+        return section.child(label("Codex reports no subscription limits.", look));
     };
     if limits.windows.is_empty() {
-        body = body.child(label("Codex reports no limit windows.", look));
+        section = section.child(label("Codex reports no limit windows.", look));
     }
-    let now = OffsetDateTime::now_utc();
     for window in &limits.windows {
         let remaining = (100.0 - window.used_percent).clamp(0.0, 100.0);
         let left = window
@@ -631,7 +695,7 @@ fn limits(data: &CliproxyUsageResponse, u: &Usage, look: &Look) -> El {
         });
         let resets = left.map(|m| format!("↻ {}", span(m)));
         let mut bar = row()
-            .key(format!("usage-limit-{}", window.id))
+            .key(format!("usage-limit-{account_index}-{}", window.id))
             .role("img")
             .label(format!(
                 "{}: {remaining:.0}% left{}{}",
@@ -697,7 +761,7 @@ fn limits(data: &CliproxyUsageResponse, u: &Usage, look: &Look) -> El {
         if let Some(pace) = pace {
             summary = summary.child(caption(pace, look).pb(5.0));
         }
-        body = body.child(
+        section = section.child(
             row()
                 .w_full()
                 .padding(16.0)
@@ -716,10 +780,22 @@ fn limits(data: &CliproxyUsageResponse, u: &Usage, look: &Look) -> El {
                 .child(bar),
         );
     }
+    let account_key = entry
+        .account
+        .id
+        .as_deref()
+        .or(entry.account.email.as_deref());
     if let Some(credits) = &limits.reset_credits {
-        body = body.child(reset_credits(credits, u, now, look));
+        section = section.child(reset_credits(
+            credits,
+            account_index,
+            account_key,
+            u,
+            now,
+            look,
+        ));
     }
-    body.child(caption(
+    section.child(caption(
         format!(
             "Checked {}",
             OffsetDateTime::parse(&limits.checked_at, &Rfc3339)
@@ -729,6 +805,31 @@ fn limits(data: &CliproxyUsageResponse, u: &Usage, look: &Look) -> El {
         ),
         look,
     ))
+}
+
+fn limits(data: &CliproxyUsageResponse, u: &Usage, look: &Look) -> El {
+    let mut body = col().key("cliproxy-limits").w_full().gap(24.0);
+    if u.limits_busy && data.accounts.is_empty() && data.limits_error.is_none() {
+        return body.child(label("Loading Codex limits…", look));
+    }
+    if data.accounts.is_empty() {
+        let title = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(el().w(8.0).h(8.0).radius(4.0).fill(look.fg))
+            .child(heading("Codex", look));
+        body = body.child(title);
+        if let Some(error) = &data.limits_error {
+            return body.child(label(error, look).wrap().w_full());
+        }
+        return body.child(label("Codex reports no subscription limits.", look));
+    }
+    let now = OffsetDateTime::now_utc();
+    for (index, entry) in data.accounts.iter().enumerate() {
+        body = body.child(account_limits_section(entry, index, u, now, look));
+    }
+    body
 }
 /// `niceScale` from T3 Code: a 1/2/5 step that gives at most `count` intervals.
 fn nice_scale(peak: f64, count: usize) -> (f64, Vec<f64>) {
@@ -1429,7 +1530,7 @@ fn overview(u: &Usage, look: &Look, wide: bool, mut body: El) -> El {
     )
     .child(
         caption(
-            "Cost and tokens count the Codex sessions run through the proxy on this machine, whichever proxy account served them. Limits are the signed-in account's.",
+            "Cost and tokens count the Codex sessions run through the proxy on this machine, whichever proxy account served them. Limits show every connected proxy account.",
             look,
         )
         .wrap()

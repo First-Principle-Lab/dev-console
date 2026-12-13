@@ -150,7 +150,11 @@ fn main() {
             state.usage.open = true;
             state.usage.metric = 2;
             let mut data = dev_console_ui_tests::usage_fixture();
-            if let Some(limits) = &mut data.limits {
+            if let Some(limits) = data
+                .accounts
+                .first_mut()
+                .and_then(|entry| entry.limits.as_mut())
+            {
                 limits.reset_credits = Some(dev_console_core::cliproxy::ResetCredits {
                     available_count: 2,
                     next_credit_id: Some("synthetic-credit".into()),
@@ -163,7 +167,7 @@ fn main() {
             }
             state.usage.data = Some(data);
             if scene == "usage-credits-dialog" {
-                state.request_reset_credit();
+                state.request_reset_credit(0);
             }
         }
         "usage-cost" | "usage-tokens" | "usage-limits" => {

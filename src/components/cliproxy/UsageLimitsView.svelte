@@ -1,7 +1,8 @@
 <script lang="ts">
-  /* The Limits view: one section for Codex, one card per rate-limit window,
-   * matching T3's pooled limit cards — a label column, a big remaining
-   * percentage with a pace icon, and a rounded bar with the pace tick cut out. */
+  /* The Limits view: one section per connected Codex account, one card per
+   * rate-limit window, matching T3's pooled limit cards — a label column, a
+   * big remaining percentage with a pace icon, and a rounded bar with the pace
+   * tick cut out. */
   import {
     PACE_LABEL,
     formatDuration,
@@ -9,13 +10,16 @@
     paceOf,
     paceTickPercent,
     remainingPercent,
-    type CliproxyLimits,
-    type LimitWindow
+    type AccountLimits,
+    type LimitWindow,
+    type ResetCredits
   } from '../../lib/usage';
 
-  let { limits, error, now }: { limits: CliproxyLimits | null; error: string | null; now: number } = $props();
-
-  const windows = $derived(limits?.windows ?? []);
+  let {
+    accounts,
+    error,
+    now
+  }: { accounts: AccountLimits[]; error: string | null; now: number } = $props();
 
   function paceMark(timeLeft: number | null): { left: string; gap: string } | null {
     if (timeLeft === null) return null;
@@ -43,77 +47,99 @@
     return formatResetsIn(window, now)?.replace('resets in ', '↻ ') ?? '';
   }
 
-  const credits = $derived(limits?.resetCredits ?? null);
-  const creditsSummary = $derived.by(() => {
-    if (credits === null || credits.availableCount <= 0) return '';
+  function creditsSummaryFor(credits: ResetCredits | null | undefined): string {
+    if (!credits || credits.availableCount <= 0) return '';
     let tail = '';
     if (credits.nextExpiresAt !== undefined) {
       const at = Date.parse(credits.nextExpiresAt);
       if (Number.isFinite(at)) tail = ` · next expires in ${formatDuration(at - now)}`;
     }
     return `${credits.availableCount} ${credits.availableCount === 1 ? 'reset credit' : 'reset credits'} banked${tail}`;
-  });
+  }
+
+  function accountIdentity(entry: AccountLimits): string | null {
+    return entry.account.email ?? entry.account.id ?? null;
+  }
 </script>
 
 <div class="limits" data-testid="cliproxy-limits">
-  {#if error}
-    <p class="notice">{error}</p>
-  {:else if windows.length === 0}
-    <p class="notice">No provider reports subscription limits.</p>
+  {#if accounts.length === 0}
+    {#if error}
+      <p class="notice">{error}</p>
+    {:else}
+      <p class="notice">No provider reports subscription limits.</p>
+    {/if}
   {:else}
-    <section class="pool">
-      <h2 class="provider">
-        <span class="dot" aria-hidden="true"></span>
-        Codex
-        {#if limits?.plan}
-          <span class="plan">{limits.plan}</span>
-        {/if}
-      </h2>
-      {#each windows as window (window.id)}
-        {@const remaining = remainingPercent(window)}
-        {@const timeLeft = paceTickPercent(window, now)}
-        {@const mark = paceMark(timeLeft)}
-        {@const pace = paceOf(window, now)}
-        <div class="card">
-          <div class="head">
-            <span class="label">{window.label}</span>
-            <span class="figure">
-              <span class="big">{remaining}%</span>
-              <span class="left">left</span>
-              {#if pace}
-                <span class="pace" role="img" aria-label={PACE_LABEL[pace]} title={PACE_LABEL[pace]}>
-                  {pace === 'ahead' ? '▲' : pace === 'under' ? '▼' : '◆'}
+    {#each accounts as entry, index (entry.account.id ?? entry.account.email ?? index)}
+      {@const plan = entry.limits?.plan ?? entry.account.plan}
+      {@const identity = accountIdentity(entry)}
+      {@const windows = entry.limits?.windows ?? []}
+      {@const creditsSummary = creditsSummaryFor(entry.limits?.resetCredits)}
+      <section class="pool" data-testid={`cliproxy-account-${index}`}>
+        <h2 class="provider">
+          <span class="dot" aria-hidden="true"></span>
+          Codex
+          {#if plan}
+            <span class="plan">{plan}</span>
+          {/if}
+          {#if identity}
+            <span class="account">{identity}</span>
+          {/if}
+        </h2>
+        {#if entry.limitsError}
+          <p class="notice">{entry.limitsError}</p>
+        {:else if !entry.limits}
+          <p class="notice">Codex reports no subscription limits.</p>
+        {:else if windows.length === 0}
+          <p class="notice">Codex reports no limit windows.</p>
+        {:else}
+          {#each windows as window (window.id)}
+            {@const remaining = remainingPercent(window)}
+            {@const timeLeft = paceTickPercent(window, now)}
+            {@const mark = paceMark(timeLeft)}
+            {@const pace = paceOf(window, now)}
+            <div class="card">
+              <div class="head">
+                <span class="label">{window.label}</span>
+                <span class="figure">
+                  <span class="big">{remaining}%</span>
+                  <span class="left">left</span>
+                  {#if pace}
+                    <span class="pace" role="img" aria-label={PACE_LABEL[pace]} title={PACE_LABEL[pace]}>
+                      {pace === 'ahead' ? '▲' : pace === 'under' ? '▼' : '◆'}
+                    </span>
+                  {/if}
                 </span>
-              {/if}
-            </span>
-          </div>
-          <div class="bar-holder">
-            <div
-              class="bar"
-              role="img"
-              aria-label={summary(window)}
-              style:clip-path={mark ? mark.gap : undefined}
-            >
-              <div class="track"></div>
-              {#if remaining > 0}
-                <div class="fill" style:width={`${remaining}%`}></div>
-              {/if}
+              </div>
+              <div class="bar-holder">
+                <div
+                  class="bar"
+                  role="img"
+                  aria-label={summary(window)}
+                  style:clip-path={mark ? mark.gap : undefined}
+                >
+                  <div class="track"></div>
+                  {#if remaining > 0}
+                    <div class="fill" style:width={`${remaining}%`}></div>
+                  {/if}
+                </div>
+                {#if mark}
+                  <span class="tick" style:left={mark.left}></span>
+                {/if}
+                <span class="bar-text">
+                  <span class="bar-name">{window.label}</span>
+                  <span class="bar-percent">{remaining}%</span>
+                  <span class="bar-resets">{resetsChip(window)}</span>
+                </span>
+              </div>
             </div>
-            {#if mark}
-              <span class="tick" style:left={mark.left}></span>
-            {/if}
-            <span class="bar-text">
-              <span class="bar-name">{window.label}</span>
-              <span class="bar-percent">{remaining}%</span>
-              <span class="bar-resets">{resetsChip(window)}</span>
-            </span>
-          </div>
-        </div>
-      {/each}
-      {#if creditsSummary}
-        <p class="credits" data-testid="cliproxy-credits">{creditsSummary}</p>
-      {/if}
-    </section>
+          {/each}
+          {#if creditsSummary}
+            <p class="credits" data-testid={`cliproxy-credits-${index}`}>{creditsSummary}</p>
+          {/if}
+        {/if}
+      </section>
+    {/each}
   {/if}
 </div>
 
@@ -131,6 +157,10 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
+  }
+  .pool + .pool {
+    padding-top: var(--sp-5);
+    border-top: var(--border-hair);
   }
   .provider {
     display: flex;
@@ -150,6 +180,14 @@
     color: var(--fg-muted);
     font-weight: 400;
     text-transform: capitalize;
+  }
+  .account {
+    margin-left: auto;
+    color: var(--fg-muted);
+    font-weight: 400;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .card {
     display: grid;
