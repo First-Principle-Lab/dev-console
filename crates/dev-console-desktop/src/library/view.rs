@@ -80,8 +80,8 @@ pub fn library_view(state: &Library, cx: &mut Cx<Library>) -> El {
         state
             .usage
             .pending_reset
-            .is_some()
-            .then(|| dialogs::reset_credit(&look)),
+            .as_ref()
+            .map(|target| dialogs::reset_credit(target, &look)),
         state
             .import
             .as_ref()

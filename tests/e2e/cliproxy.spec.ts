@@ -13,8 +13,12 @@ test('CLI Proxy shows cost, tokens, period breakdown and remaining quota', async
   await page.getByRole('tab', { name: 'Hour', exact: true }).click();
   await expect(page.getByTestId('cliproxy-breakdown-time')).toBeVisible();
   await page.getByTestId('cliproxy-metric-limits').click();
-  await expect(page.getByTestId('cliproxy-limits')).toContainText('66%');
-  await expect(page.getByTestId('cliproxy-limits')).toContainText('91%');
+  await expect(page.getByTestId('cliproxy-account-0')).toContainText('user@example.com');
+  await expect(page.getByTestId('cliproxy-account-0')).toContainText('66%');
+  await expect(page.getByTestId('cliproxy-account-0')).toContainText('91%');
+  await expect(page.getByTestId('cliproxy-account-1')).toContainText('second@example.com');
+  await expect(page.getByTestId('cliproxy-account-1')).toContainText('88%');
+  await expect(page.getByTestId('cliproxy-account-1')).toContainText('75%');
   await page.getByTestId('cliproxy-refresh').click();
   await expect(page.getByTestId('cliproxy-refresh')).toBeEnabled();
 });

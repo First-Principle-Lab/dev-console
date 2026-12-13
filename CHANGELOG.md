@@ -5,6 +5,12 @@ Every release of Dev Console, newest first. Each version matches a GitHub releas
 
 ## Unreleased
 
+## 0.0.17 — 2026-12-13
+
+### Added
+
+- Show every connected Codex account in `~/.cli-proxy-api` on the CLI Proxy Limits tab by default, fetching all accounts' limits and reset credits concurrently and targeting the selected account when redeeming a reset credit.
+
 ## 0.0.16 — 2026-12-01
 
 ### Added

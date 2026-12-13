@@ -41,10 +41,21 @@ export interface CliproxyLimits {
   resetCredits: ResetCredits | null;
 }
 
+export interface CliproxyAccount {
+  id?: string | null;
+  email: string | null;
+  plan: string | null;
+}
+
+export interface AccountLimits {
+  account: CliproxyAccount;
+  limits: CliproxyLimits | null;
+  limitsError: string | null;
+}
+
 /** What the `cliproxy_usage` IPC command returns. */
 export interface CliproxyUsage {
-  account: { email: string | null; plan: string | null };
-  limits: CliproxyLimits | null;
+  accounts: AccountLimits[];
   limitsError: string | null;
   records: UsageRecord[];
 }
