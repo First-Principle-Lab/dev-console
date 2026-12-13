@@ -5,7 +5,7 @@ screens") asks for more than a list of screens that exist. It asks for **every u
 behaviour the shipped app has** to be mapped either to the native test that now decides it or to an
 explicit statement of what is still missing. This document is that map.
 
-**Read the summary first.** Of the 196 behaviours inventoried below, **121 are decided by a native
+**Read the summary first.** Of the 197 behaviours inventoried below, **122 are decided by a native
 test**, **17 are partly decided** and **58 are not decided by a native test**. The screens are built:
 Library (list, project groups, details, editor, extra fields, run approval and output, delete and
 unsaved-changes dialogs, narrow layout), Finder (search, completion, copy, project context, locked
@@ -333,6 +333,7 @@ The pure logic the views call, ported into `dev-console-core` with its own tests
 | `missing quota does not hide token history` | NOT COVERED | Browser/unit coverage exists; equivalent native assertions for this precise observable are pending. Seam: usage-analytics |
 | `empty data and a failed request are explicit` | NOT COVERED | Browser/unit coverage exists; equivalent native assertions for this precise observable are pending. Seam: usage-analytics |
 | `pending usage shows loading instead of zero totals` | NATIVE-TEST | `pending_history_never_draws_zero_totals`, `local_totals_are_visible_while_online_limits_are_pending`, `totals_land_before_the_online_limits_answer` |
+| `an account awaiting sign-in stays visible beside a healthy account after refresh` | NATIVE-TEST | `refresh_keeps_an_account_awaiting_sign_in_beside_healthy_limits` |
 
 ### tests/unit/usage.test.ts
 
@@ -368,10 +369,10 @@ Machine-checked against the rows above: `the_matrix_summary_counts_match_its_row
 
 | Status | Rows |
 | --- | --- |
-| NATIVE-TEST | 121 |
+| NATIVE-TEST | 122 |
 | PARTIAL | 17 |
 | NOT COVERED | 58 |
-| **Total** | **196** |
+| **Total** | **197** |
 
 | Missing seam | Rows waiting on it | What the rows still need |
 | --- | --- | --- |
@@ -396,7 +397,7 @@ Machine-checked against the rows above: `the_matrix_summary_counts_match_its_row
 
 | Spec | Rows | NATIVE-TEST | PARTIAL | NOT COVERED |
 | --- | --- | --- | --- | --- |
-| `tests/e2e/cliproxy.spec.ts` | 4 | 1 | 0 | 3 |
+| `tests/e2e/cliproxy.spec.ts` | 5 | 2 | 0 | 3 |
 | `tests/unit/usage.test.ts` | 23 | 1 | 0 | 22 |
 | `tests/e2e/environment.spec.ts` | 4 | 3 | 1 | 0 |
 | `tests/e2e/finder.spec.ts` | 24 | 19 | 5 | 0 |

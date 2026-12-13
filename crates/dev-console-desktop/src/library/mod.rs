@@ -12,6 +12,8 @@ mod editor;
 mod environment;
 mod history;
 mod import;
+pub mod mcp;
+pub mod ports;
 pub mod settings;
 pub mod usage;
 mod view;
@@ -26,6 +28,7 @@ use dev_console_core::models::{
     RunRequest, SaveRequest,
 };
 use dev_console_core::services::{AppEvent, Effects};
+use dev_console_core::template::Template;
 use dev_console_core::validation::{empty_draft, validate_editor_draft};
 use dev_console_core::Surface;
 use rune::{Chord, KeyEvent, TextEdit, Tx};
@@ -33,6 +36,7 @@ use rune::{Chord, KeyEvent, TextEdit, Tx};
 pub use editor::Editor;
 pub use environment::Environment;
 pub use import::ProjectImport;
+pub use mcp::McpPanel;
 pub use settings::SettingsPanel;
 pub use view::library_view;
 
@@ -67,6 +71,152 @@ pub enum Stream {
     Stderr,
 }
 
+/// What the Run dialog knows about one `{{secret:<name>}}` reference. A state, never a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretCheck {
+    /// The secret list is still being read.
+    Checking,
+    Resolved,
+    Locked,
+    Missing,
+    Ambiguous,
+}
+
+/// One `{{secret:<name>}}` reference shown in the Run dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSecret {
+    pub name: String,
+    pub check: SecretCheck,
+}
+
+/// One `{{param}}` input in the Run dialog.
+#[derive(Debug, Clone)]
+pub struct RunParam {
+    pub name: String,
+    pub default: Option<String>,
+    pub options: Vec<String>,
+    pub value: TextEdit,
+}
+
+/// The parameter inputs and secret badges of a templated command's Run dialog.
+///
+/// Built only from the command's template, and from `list_entries` for secret names: no secret
+/// value ever reaches this state or the view drawn from it.
+#[derive(Debug, Clone)]
+pub struct RunForm {
+    pub params: Vec<RunParam>,
+    pub secrets: Vec<RunSecret>,
+    needs_terminal: bool,
+}
+
+impl RunForm {
+    /// `None` for a command with no placeholders, so an ordinary run shows exactly what it did.
+    pub fn from_template(template: &Template, unlocked: bool) -> Option<RunForm> {
+        let mut params: Vec<RunParam> = template
+            .parameters()
+            .into_iter()
+            .map(|parameter| {
+                let value = TextEdit::new(parameter.prefill().unwrap_or_default());
+                RunParam {
+                    name: parameter.name,
+                    default: parameter.default,
+                    options: parameter.options,
+                    value,
+                }
+            })
+            .collect();
+        if let Some(first) = params.iter_mut().find(|param| param.options.is_empty()) {
+            first.value.focused = true;
+        }
+        let secrets: Vec<RunSecret> = template
+            .secrets()
+            .into_iter()
+            .map(|secret| RunSecret {
+                name: secret.name,
+                check: if unlocked {
+                    SecretCheck::Checking
+                } else {
+                    SecretCheck::Locked
+                },
+            })
+            .collect();
+        if params.is_empty() && secrets.is_empty() {
+            return None;
+        }
+        let needs_terminal = template.parts().iter().any(|part| matches!(part,
+            dev_console_core::template::Part::Text(text) if dev_console_core::execution::needs_terminal(text)));
+        Some(RunForm {
+            params,
+            secrets,
+            needs_terminal,
+        })
+    }
+
+    pub fn is_checking(&self) -> bool {
+        self.secrets
+            .iter()
+            .any(|secret| secret.check == SecretCheck::Checking)
+    }
+
+    /// Why a referenced secret cannot be used, in the words the dialog shows. Checking is reported
+    /// as the neutral in-progress line rather than as a failure.
+    pub fn secret_message(&self) -> Option<String> {
+        if self.needs_terminal && !self.secrets.is_empty() {
+            return Some("Cannot redact vault secrets in an external terminal. Remove sudo or the secret reference.".into());
+        }
+        for secret in &self.secrets {
+            match secret.check {
+                SecretCheck::Resolved => {}
+                SecretCheck::Checking => {
+                    return Some("Checking the referenced secrets…".into());
+                }
+                SecretCheck::Locked => {
+                    return Some(format!(
+                        "Unlock the vault to use the secret “{}”.",
+                        secret.name
+                    ));
+                }
+                SecretCheck::Missing => {
+                    return Some(format!("No secret named “{}” was found.", secret.name));
+                }
+                SecretCheck::Ambiguous => {
+                    return Some(format!(
+                        "More than one secret is named “{}”; rename one so it is unambiguous.",
+                        secret.name
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Why a parameter is not usable yet.
+    pub fn param_message(&self) -> Option<String> {
+        for param in &self.params {
+            let value = param.value.text.trim();
+            if value.is_empty() && param.options.is_empty() && param.default.is_none() {
+                return Some(format!("Enter a value for “{}”.", param.name));
+            }
+            if !param.options.is_empty() && !param.options.iter().any(|option| option == value) {
+                return Some(format!("Choose one of the options for “{}”.", param.name));
+            }
+        }
+        None
+    }
+
+    /// The first thing standing between this form and a run.
+    pub fn blocking_message(&self) -> Option<String> {
+        self.secret_message().or_else(|| self.param_message())
+    }
+
+    pub fn values(&self) -> std::collections::BTreeMap<String, String> {
+        self.params
+            .iter()
+            .map(|param| (param.name.clone(), param.value.text.clone()))
+            .collect()
+    }
+}
+
 pub struct Library {
     hub: Hub,
     exec: Exec<Library>,
@@ -79,6 +229,9 @@ pub struct Library {
     pub usage: usage::Usage,
     /// Where the CLI Proxy dashboard reads history and limits. Tests replace this.
     pub usage_sources: usage::Sources,
+    pub ports: ports::Ports,
+    /// Where the Ports view reads `/proc` and stops processes. Tests replace this.
+    pub ports_sources: ports::Sources,
     pub query: TextEdit,
     pub entries: Vec<EntryMeta>,
     pub selected_id: Option<String>,
@@ -97,8 +250,11 @@ pub struct Library {
     pub status: Option<String>,
     pub pending_delete: Option<EntryMeta>,
     pub pending_run: Option<EntryDetails>,
+    /// The Run dialog's parameter inputs and secret badges, when the command has placeholders.
+    pub run_form: Option<RunForm>,
     pub run_output: Option<RunOutput>,
     run_serial: u64,
+    run_form_serial: u64,
     pub copying_stream: Option<Stream>,
     pub copied_stream: Option<Stream>,
     pub output_copy_error: Option<String>,
@@ -119,6 +275,10 @@ pub struct Library {
     pub settings: Option<SettingsPanel>,
     pub import: Option<ProjectImport>,
     pub environment: Option<Environment>,
+    pub mcp: Option<McpPanel>,
+    /// Where the MCP definitions live. Tests pin a temporary file; production uses the data
+    /// directory's `mcp-servers.json`.
+    pub mcp_store_path: Option<std::path::PathBuf>,
     /// Bound to a field whose owner is gone, so a late keystroke has somewhere harmless to land.
     scratch: TextEdit,
     list_serial: u64,
@@ -143,6 +303,8 @@ impl Library {
             tab: Kind::Command,
             usage: usage::Usage::default(),
             usage_sources: usage::Sources::default(),
+            ports: ports::Ports::default(),
+            ports_sources: ports::Sources::default(),
             query: TextEdit::new(String::new()),
             entries: Vec::new(),
             selected_id: None,
@@ -160,8 +322,10 @@ impl Library {
             status: None,
             pending_delete: None,
             pending_run: None,
+            run_form: None,
             run_output: None,
             run_serial: 0,
+            run_form_serial: 0,
             copying_stream: None,
             copied_stream: None,
             output_copy_error: None,
@@ -178,6 +342,8 @@ impl Library {
             settings: None,
             import: None,
             environment: None,
+            mcp: None,
+            mcp_store_path: None,
             scratch: TextEdit::new(String::new()),
             list_serial: 0,
             details_serial: 0,
@@ -337,7 +503,7 @@ impl Library {
 
     /// Ctrl+1 / Ctrl+2 and the tab strip. Refused while an unsaved edit is open.
     pub fn select_tab(&mut self, next: Kind) -> bool {
-        if self.tab == next && !self.usage.open {
+        if self.tab == next && !self.usage.open && !self.ports.open {
             return false;
         }
         if self.draft_dirty() {
@@ -347,12 +513,18 @@ impl Library {
         self.editing = None;
         self.selected_suggestion = None;
         self.entry_options_open = false;
-        self.usage.open = false;
+        self.leave_views();
         self.tab = next;
         self.selected_id = None;
         self.details = None;
         self.load_list();
         true
+    }
+
+    /// Closes the full-window views (the CLI Proxy dashboard and Ports) without touching the list.
+    pub(crate) fn leave_views(&mut self) {
+        self.usage.open = false;
+        self.ports.open = false;
     }
 
     pub fn select(&mut self, id: &str) {
@@ -363,14 +535,14 @@ impl Library {
         self.editing = None;
         self.selected_suggestion = None;
         self.entry_options_open = false;
-        self.usage.open = false;
+        self.leave_views();
         self.selected_id = Some(id.to_owned());
         self.load_details(id.to_owned());
     }
 
     /// The narrow layout's "List" button: back from the detail pane.
     pub fn back_to_list(&mut self) {
-        self.usage.open = false;
+        self.leave_views();
         self.selected_id = None;
         self.selected_suggestion = None;
         self.entry_options_open = false;
@@ -379,7 +551,7 @@ impl Library {
 
     /// Ctrl+N and New: an empty draft on the current tab, in the selected command's project.
     pub fn start_new(&mut self) {
-        self.usage.open = false;
+        self.leave_views();
         if self.draft_dirty() {
             self.status = Some(BUSY_EDIT.into());
             return;
@@ -676,19 +848,116 @@ impl Library {
         );
     }
 
-    /// Run: ask first. The dialog shows the exact command and where it runs.
+    /// Run: ask first. The dialog shows the exact command, where it runs, an input for every
+    /// `{{parameter}}`, and whether every `{{secret:<name>}}` can be read - never a secret value.
     pub fn request_run(&mut self) {
-        self.pending_run = self.details.clone();
+        let Some(details) = self.details.clone() else {
+            return;
+        };
+        self.run_form_serial += 1;
+        let serial = self.run_form_serial;
+        let unlocked = self.vault.as_ref().is_some_and(|vault| vault.unlocked);
+        let template = Template::parse(details.command.as_deref().unwrap_or_default());
+        let form = RunForm::from_template(&template, unlocked);
+        let checking = form.as_ref().is_some_and(RunForm::is_checking);
+        self.run_form = form;
+        self.pending_run = Some(details);
+        if !checking {
+            return;
+        }
+        // Secret *names* come from the same metadata list the Secrets tab shows. The values stay
+        // in the vault until the command is built for the process.
+        let actions = self.hub.library.clone();
+        self.exec.clone().run(
+            self,
+            move || {
+                actions.list_entries(ListRequest {
+                    kind: Kind::Secret,
+                    ..Default::default()
+                })
+            },
+            move |state, outcome| {
+                if serial != state.run_form_serial {
+                    return;
+                }
+                let Some(form) = state.run_form.as_mut() else {
+                    return;
+                };
+                let names: Option<Vec<String>> = outcome
+                    .ok()
+                    .map(|entries| entries.into_iter().map(|entry| entry.name).collect());
+                for secret in form.secrets.iter_mut() {
+                    if secret.check != SecretCheck::Checking {
+                        continue;
+                    }
+                    secret.check = match &names {
+                        // The vault locked or became unavailable while the dialog was opening:
+                        // that is a state the person can fix by unlocking, not a missing secret.
+                        None => SecretCheck::Locked,
+                        Some(names) => {
+                            match names
+                                .iter()
+                                .filter(|name| name.trim().eq_ignore_ascii_case(secret.name.trim()))
+                                .count()
+                            {
+                                0 => SecretCheck::Missing,
+                                1 => SecretCheck::Resolved,
+                                _ => SecretCheck::Ambiguous,
+                            }
+                        }
+                    };
+                }
+            },
+        );
     }
 
     pub fn cancel_run(&mut self) {
         self.pending_run = None;
+        self.run_form = None;
+        self.run_form_serial += 1;
+    }
+
+    /// The field a Run dialog input is bound to. The owner can go away while a late keystroke is
+    /// in flight, which lands in the scratch field exactly as the editor's fields do.
+    pub(crate) fn run_param_field(&mut self, index: usize) -> &mut TextEdit {
+        match self
+            .run_form
+            .as_mut()
+            .and_then(|form| form.params.get_mut(index))
+        {
+            Some(param) => &mut param.value,
+            None => &mut self.scratch,
+        }
+    }
+
+    /// An option chip press: the chosen choice becomes the parameter's value.
+    pub(crate) fn set_run_param(&mut self, index: usize, value: String) {
+        if let Some(param) = self
+            .run_form
+            .as_mut()
+            .and_then(|form| form.params.get_mut(index))
+        {
+            param.value.replace_text(value);
+        }
     }
 
     pub fn confirm_run(&mut self) {
+        // A missing or ambiguous secret, a locked vault, or an empty parameter keeps the dialog
+        // open with its own inline line rather than starting a process that cannot work.
+        if let Some(form) = self.run_form.as_ref() {
+            if form.blocking_message().is_some() {
+                return;
+            }
+        }
         let Some(target) = self.pending_run.take() else {
             return;
         };
+        let params = self
+            .run_form
+            .take()
+            .map(|form| form.values())
+            .unwrap_or_default();
+        self.run_form_serial += 1;
         self.status = None;
         self.run_serial += 1;
         let serial = self.run_serial;
@@ -707,6 +976,7 @@ impl Library {
                     id: target.meta.id,
                     expected_revision: target.meta.revision,
                     approved: true,
+                    params,
                 })
             },
             move |state, outcome| {
@@ -830,6 +1100,14 @@ impl Library {
             self.list_serial += 1;
             self.details_serial += 1;
             self.sensitive_serial += 1;
+            // An open Run dialog stops claiming its secrets are resolved, and an answer from the
+            // secret list that was already in flight is refused.
+            self.run_form_serial += 1;
+            if let Some(form) = self.run_form.as_mut() {
+                for secret in form.secrets.iter_mut() {
+                    secret.check = SecretCheck::Locked;
+                }
+            }
             if let Some(details) = self.details.as_mut() {
                 details.value = None;
             }
@@ -951,7 +1229,7 @@ impl Library {
             return;
         }
         self.editing = None;
-        self.usage.open = false;
+        self.leave_views();
         self.tab = kind;
         match entry_id {
             Some(id) => {
@@ -1108,6 +1386,13 @@ impl Library {
     /// The frame hook: a status is a toast, so it leaves on its own. A confirmation ("Copied",
     /// "Saved") stays long enough to be read once; anything else stays twice as long.
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        if self.ports.open && !self.dialog_open() {
+            let interval = std::time::Duration::from_secs(5);
+            if !self.ports.busy && self.ports.scanned.is_none_or(|t| t.elapsed() >= interval) {
+                self.refresh_ports();
+            }
+            tx.wake_after(interval);
+        }
         if crate::updater::target().is_some() {
             if self
                 .updates
@@ -1155,6 +1440,8 @@ impl Library {
         if narrow != self.narrow {
             self.narrow = narrow;
             if !narrow
+                && !self.ports.open
+                && !self.usage.open
                 && self.selected_id.is_none()
                 && self.selected_suggestion.is_none()
                 && self.editing.is_none()
@@ -1187,7 +1474,9 @@ impl Library {
             || self.pending_close
             || self.import.is_some()
             || self.environment.is_some()
+            || self.mcp.is_some()
             || self.settings.is_some()
+            || self.ports.pending_stop.is_some()
     }
 
     /// Escape in the editor, from the window or from one of its fields. It leaves an editor
@@ -1267,6 +1556,9 @@ impl Library {
         } else if self.shortcut_matches("cliProxy", ev, tx) {
             tx.instant();
             self.open_usage();
+        } else if self.shortcut_matches("ports", ev, tx) {
+            tx.instant();
+            self.open_ports();
         } else {
             return false;
         }
@@ -1299,7 +1591,7 @@ impl Library {
                 self.request_close();
             }
             AppEvent::WindowIntent(intent) => {
-                self.usage.open = false;
+                self.leave_views();
                 self.selected_suggestion = None;
                 self.entry_options_open = false;
                 self.tab = intent.kind;

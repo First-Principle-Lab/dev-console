@@ -20,11 +20,21 @@ fn fake_sources() -> Sources {
         local,
         limits,
         redeem: no_redeem,
+        set_disabled: no_control,
+        clear_cooldown: no_cooldown,
     }
 }
 
 fn no_redeem(_: &str, _: &str) -> AppResult<ResetCreditResult> {
     panic!("a test that never confirms a reset spent a credit")
+}
+
+fn no_control(_: &str, _: bool) -> AppResult<()> {
+    panic!("a test that never presses Enable or Disable wrote an auth file")
+}
+
+fn no_cooldown(_: &str) -> AppResult<()> {
+    panic!("a test that never clears a cooldown called the proxy")
 }
 
 #[test]
@@ -236,6 +246,8 @@ fn refresh_on_the_limits_tab_reads_only_limits() {
             local,
             limits,
             redeem: no_redeem,
+            set_disabled: no_control,
+            clear_cooldown: no_cooldown,
         };
         s.usage.data = Some(dev_console_ui_tests::usage_fixture());
         s.open_usage();
@@ -307,6 +319,8 @@ fn banked_reset_credits_are_spent_only_after_confirmation() {
             local,
             limits,
             redeem,
+            set_disabled: no_control,
+            clear_cooldown: no_cooldown,
         };
         s.usage.data = Some(with_credits());
         s.open_usage();
@@ -379,4 +393,116 @@ fn one_failing_account_does_not_hide_other_connected_accounts() {
         Some("second@example.com")
     );
     assert!(stage.has("usage-limit-1-session"));
+}
+
+/// Accounts carry a live badge, can be enabled/disabled from the Limits view, and offer to clear
+/// a cooldown the proxy reports. Every callback here is synthetic.
+#[test]
+fn accounts_can_be_enabled_disabled_and_their_cooldown_cleared() {
+    use dev_console_core::cliproxy::ProxyAccountStatus;
+    use std::sync::Mutex;
+    static TOGGLED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+    static CLEARED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn data() -> CliproxyUsageResponse {
+        let mut data = dev_console_ui_tests::usage_fixture();
+        // The first account is disabled in the proxy: no limits, and an Enable button.
+        data.accounts[0].account.disabled = true;
+        data.accounts[0].limits = None;
+        // The second is in a cooldown the proxy reports.
+        data.accounts[1].proxy = Some(ProxyAccountStatus {
+            disabled: false,
+            unavailable: true,
+            quota_exceeded: true,
+            status_message: Some("quota used up".into()),
+            next_retry_after: None,
+        });
+        data
+    }
+    fn local(_: Option<String>, _: Option<String>) -> AppResult<CliproxyUsageResponse> {
+        Ok(data())
+    }
+    fn limits() -> CliproxyLimits {
+        data().limits_snapshot()
+    }
+    fn set_disabled(account_id: &str, disabled: bool) -> AppResult<()> {
+        TOGGLED
+            .lock()
+            .unwrap()
+            .push((account_id.to_string(), disabled));
+        Ok(())
+    }
+    fn clear_cooldown(account_id: &str) -> AppResult<()> {
+        CLEARED.lock().unwrap().push(account_id.to_string());
+        Ok(())
+    }
+
+    let profile = Profile::new("usage-account-controls");
+    let mut stage = profile.library();
+    stage.apply(|s| {
+        s.usage_sources = Sources {
+            local,
+            limits,
+            redeem: no_redeem,
+            set_disabled,
+            clear_cooldown,
+        };
+        s.usage.data = Some(data());
+        s.open_usage();
+        s.usage.metric = 2;
+    });
+
+    // The header badge follows the proxy's view.
+    for key in ["usage-status-0", "usage-status-1"] {
+        assert!(stage.has(key), "{key} is missing");
+    }
+    assert!(stage.shows("Disabled"));
+    assert!(stage.shows("Cooldown"));
+    assert!(stage.shows("routing around this account"));
+    // A disabled account says why it has no limits and offers Enable, not a cooldown action.
+    assert!(stage.press("usage-toggle-disabled-0"));
+    assert!(
+        stage.text_inside("usage-toggle-disabled-0"),
+        "the control names its action"
+    );
+    assert_eq!(
+        *TOGGLED.lock().unwrap(),
+        [("codex-synthetic-1.json".to_string(), false)],
+        "Enable sends disabled = false for the chosen account"
+    );
+    assert!(stage.shows("Enabled. Its limits will be read again."));
+
+    // The cooling account offers Clear cooldown, which asks the proxy for that account only.
+    assert!(stage.press("usage-clear-cooldown-1"));
+    assert_eq!(
+        *CLEARED.lock().unwrap(),
+        ["codex-synthetic-2.json".to_string()]
+    );
+    assert!(stage.shows("Cooldown cleared. The proxy will route to this account again."));
+    // A successful action re-reads the limits.
+    assert!(!stage.state().usage.limits_busy);
+}
+
+#[test]
+fn refresh_keeps_an_account_awaiting_sign_in_beside_healthy_limits() {
+    let profile = Profile::new("usage-token-missing");
+    let mut stage = profile.library();
+    stage.apply(|s| {
+        s.usage_sources = fake_sources();
+        s.usage_sources.limits = || {
+            let mut data = dev_console_ui_tests::usage_fixture();
+            data.accounts[0].limits = None;
+            data.accounts[0].limits_error =
+                Some("No access token. Sign in again through CLI Proxy.".into());
+            data.limits_snapshot()
+        };
+        s.usage.data = Some(dev_console_ui_tests::usage_fixture());
+        s.open_usage();
+        s.usage.metric = 2;
+        s.refresh_limits();
+    });
+    assert!(stage.shows("Sign in again"));
+    assert!(stage.has("usage-toggle-disabled-0"));
+    assert!(stage.has("usage-limit-1-session"));
+    assert!(stage.shows("second@example.com"));
 }

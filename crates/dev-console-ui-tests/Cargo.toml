@@ -12,6 +12,10 @@ publish = false
 path = "src/lib.rs"
 doctest = false
 
+[[test]]
+name = "settings_ports"
+path = "../../tests/e2e/settings_ports.rs"
+
 [dependencies]
 time = { workspace = true }
 dev-console-core = { path = "../dev-console-core" }

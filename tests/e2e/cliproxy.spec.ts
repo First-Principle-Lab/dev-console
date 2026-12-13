@@ -52,3 +52,18 @@ test('pending usage shows loading instead of zero totals', async ({ page }) => {
   await expect(page.getByTestId('cliproxy-breakdown-model')).toBeVisible();
   await expect(page.getByTestId('cliproxy-loading')).toHaveCount(0);
 });
+
+test('an account awaiting sign-in stays visible beside a healthy account after refresh', async ({ page }) => {
+  await boot(page, { cliproxy: { accounts: [
+    { account: { id: 'one', email: 'one@example.com' }, limits: null, limitsError: 'No access token. Sign in again through CLI Proxy.' },
+    { account: { id: 'two', email: 'two@example.com' }, limits: {
+      plan: 'plus', checkedAt: new Date().toISOString(),
+      windows: [{ id: 'session', kind: 'session', label: 'Session', usedPercent: 24, windowDurationMins: 300 }]
+    }, limitsError: null }
+  ] } });
+  await page.getByTestId('tab-cliproxy').click();
+  await page.getByTestId('cliproxy-metric-limits').click();
+  await page.getByTestId('cliproxy-refresh').click();
+  await expect(page.getByTestId('cliproxy-account-0')).toContainText('Sign in again');
+  await expect(page.getByTestId('cliproxy-account-1')).toContainText('76%');
+});

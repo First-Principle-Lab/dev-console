@@ -5,9 +5,10 @@
 //! opener, so the shell only has to draw the scrim and the panel and name the dismiss route.
 
 use dev_console_core::models::{EntryDetails, EntryMeta};
-use rune::{col, el, row, text, El, ScrollSpec};
+use rune::{col, el, icon, row, text, El, ScrollSpec};
+use rune_kit::{Kit, TextInput};
 
-use super::{Library, RunOutput, RunPhase, Stream};
+use super::{Library, RunForm, RunOutput, RunPhase, RunSecret, SecretCheck, Stream};
 use crate::icons;
 use crate::theme::{size, text as ts, Look};
 use crate::widgets::{self, Tone, Variant};
@@ -167,11 +168,104 @@ pub fn delete(target: &EntryMeta, look: &Look) -> El {
     )
 }
 
-pub fn run(target: &EntryDetails, look: &Look) -> El {
+/// A badge for one `{{secret:<name>}}` reference. The wording is the state, and the label keeps
+/// the placeholder name; no value is ever part of this row.
+fn secret_badge(look: &Look, index: usize, secret: &RunSecret) -> El {
+    let (label, ink, fill) = match secret.check {
+        SecretCheck::Checking => ("Checking…", look.muted, look.raised),
+        SecretCheck::Resolved => ("Resolved", look.ok, look.ok_soft),
+        SecretCheck::Locked => ("Vault locked", look.warn, look.warn_soft),
+        SecretCheck::Missing => ("Secret not found", look.danger, look.danger_soft),
+        SecretCheck::Ambiguous => ("Ambiguous name", look.danger, look.danger_soft),
+    };
+    row()
+        .key(format!("run-secret-{index}"))
+        .role("status")
+        .label(format!("Secret “{}”: {label}", secret.name))
+        .w_full()
+        .gap(size::SP2)
+        .center_y()
+        .child(icon(&icons::SECRET, 13.0).color(look.dim))
+        .child(
+            text(format!("{{{{secret:{}}}}}", secret.name))
+                .font(ts::MONO_SM)
+                .color(look.fg)
+                .truncate(),
+        )
+        .child(el().grow(1.0))
+        .child(widgets::badge(look, label, ink, fill))
+}
+
+/// One `{{param}}`: a text field, or a row of choices when the template enumerated them.
+fn param_field(index: usize, param: &super::RunParam, look: &Look, kit: &Kit) -> El {
+    if param.options.is_empty() {
+        let missing = param.value.text.trim().is_empty() && param.default.is_none();
+        let input = TextInput::new(&param.value)
+            .width(None)
+            .label(param.name.clone())
+            .placeholder(param.default.clone().unwrap_or_else(|| "Value".to_owned()))
+            .invalid(missing)
+            .text_style(ts::MONO)
+            .on_edit(move |state: &mut Library| state.run_param_field(index))
+            .on_submit(|state: &mut Library, _| state.confirm_run())
+            .build(kit)
+            .key(format!("run-param-{}", param.name));
+        return col()
+            .w_full()
+            .gap(4.0)
+            .child(
+                text(param.name.clone())
+                    .key(format!("run-label-{index}"))
+                    .font(ts::SM)
+                    .color(look.muted)
+                    .wrap(),
+            )
+            .child(input);
+    }
+    let mut choices = row()
+        .key(format!("run-param-{}", param.name))
+        .label(format!("Choices for {}", param.name))
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text(param.name.clone())
+                .font(ts::SM)
+                .color(look.muted)
+                .w(110.0)
+                .truncate(),
+        );
+    for (option_index, option) in param.options.iter().enumerate() {
+        let selected = param.value.text.trim() == option;
+        let chosen = option.clone();
+        choices = choices.child(
+            widgets::button_sm(
+                look,
+                format!("run-param-{}-option-{option_index}", param.name),
+                option,
+                None,
+                if selected {
+                    Variant::Primary
+                } else {
+                    Variant::Default
+                },
+            )
+            .on_press(move |state: &mut Library| state.set_run_param(index, chosen.clone())),
+        );
+    }
+    choices
+}
+
+pub fn run(target: &EntryDetails, form: Option<&RunForm>, look: &Look, kit: &Kit) -> El {
     let mut body = vec![
         paragraph(
             look,
-            "Output shows here. A command that uses sudo opens your terminal instead.",
+            if form.is_some_and(|form| !form.secrets.is_empty()) {
+                "Only run commands you trust. Exact secret values are masked in captured output."
+            } else {
+                "Output shows here. A command that uses sudo opens your terminal instead."
+            },
         ),
         code_block(
             look,
@@ -195,6 +289,41 @@ pub fn run(target: &EntryDetails, look: &Look) -> El {
                 ),
         );
     }
+    if let Some(form) = form {
+        if !form.params.is_empty() {
+            body.push(widgets::section_label(look, "Parameters"));
+            for (index, param) in form.params.iter().enumerate() {
+                body.push(param_field(index, param, look, kit));
+            }
+        }
+        if !form.secrets.is_empty() {
+            body.push(widgets::section_label(look, "Secrets"));
+            for (index, secret) in form.secrets.iter().enumerate() {
+                body.push(secret_badge(look, index, secret));
+            }
+        }
+        if let Some(message) = form.secret_message() {
+            body.push(widgets::status_line(
+                look,
+                "run-template-error",
+                if form.is_checking() {
+                    Tone::Info
+                } else {
+                    Tone::Error
+                },
+                &message,
+            ));
+        } else if let Some(message) = form.param_message() {
+            body.push(widgets::status_line(
+                look,
+                "run-template-error",
+                Tone::Warn,
+                &message,
+            ));
+        }
+    }
+    let blocked = form.is_some_and(|form| form.blocking_message().is_some());
+    let confirm = widgets::button(look, "confirm-run", "Run", None, Variant::Primary);
     shell(
         look,
         "run-dialog",
@@ -205,8 +334,11 @@ pub fn run(target: &EntryDetails, look: &Look) -> El {
             el().grow(1.0),
             widgets::button(look, "cancel-run", "Cancel", None, Variant::Default)
                 .on_press(|state: &mut Library| state.cancel_run()),
-            widgets::button(look, "confirm-run", "Run", None, Variant::Primary)
-                .on_press(|state: &mut Library| state.confirm_run()),
+            if blocked {
+                widgets::disabled(confirm)
+            } else {
+                confirm.on_press(|state: &mut Library| state.confirm_run())
+            },
         ],
         |state: &mut Library| state.cancel_run(),
     )
@@ -373,6 +505,38 @@ pub fn reset_credit(target: &super::usage::PendingReset, look: &Look) -> El {
                 .on_press(|state: &mut Library| state.confirm_reset_credit()),
         ],
         |state: &mut Library| state.cancel_reset_credit(),
+    )
+}
+
+/// Stopping a listening process. The dialog names the process, its PID and its port before SIGTERM
+/// is sent, because the row's trash icon alone cannot say which process a reader is about to end.
+pub fn stop_port(target: &super::ports::PendingStop, look: &Look) -> El {
+    let process = if target.process.is_empty() {
+        "This process".to_string()
+    } else {
+        format!("“{}” (PID {})", target.process, target.pid)
+    };
+    shell(
+        look,
+        "port-stop-dialog",
+        "Stop this process?",
+        false,
+        vec![paragraph(
+            look,
+            &format!(
+                "{process} is listening on port {}. It receives SIGTERM, so it can save its work before exiting. Unsaved work is lost if it does not shut down cleanly.",
+                target.port
+            ),
+        )],
+        vec![
+            el().grow(1.0),
+            widgets::button(look, "cancel-port-stop", "Cancel", None, Variant::Default)
+                .on_press(|state: &mut Library| state.cancel_stop_port()),
+            widgets::button(look, "confirm-port-stop", "Stop process", None, Variant::Danger)
+                .fill(look.danger_soft)
+                .on_press(|state: &mut Library| state.confirm_stop_port()),
+        ],
+        |state: &mut Library| state.cancel_stop_port(),
     )
 }
 

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{AppError, AppResult};
 
-pub const ACTIONS: [(&str, &str, &str); 7] = [
+pub const ACTIONS: [(&str, &str, &str); 8] = [
     ("search", "Search", "ctrl+k"),
     ("newEntry", "New entry", "ctrl+n"),
     ("editEntry", "Edit the selected entry", "ctrl+e"),
@@ -11,6 +11,7 @@ pub const ACTIONS: [(&str, &str, &str); 7] = [
     ("commands", "Commands", "ctrl+1"),
     ("secrets", "Secrets", "ctrl+2"),
     ("cliProxy", "CLI Proxy", "ctrl+3"),
+    ("ports", "Ports", "ctrl+4"),
 ];
 
 pub fn defaults() -> BTreeMap<String, String> {

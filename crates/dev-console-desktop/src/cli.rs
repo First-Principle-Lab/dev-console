@@ -11,6 +11,18 @@ pub enum CliproxyCommand {
     Status,
 }
 
+/// `dev-console mcp list` and `dev-console mcp sync`. A target is one of the tools the sync
+/// knows; without one, every tool is synced.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum McpCommand {
+    Run(String),
+    List,
+    Sync {
+        dry_run: bool,
+        target: Option<dev_console_core::mcp::Target>,
+    },
+}
+
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum Intent {
     /// `dev-console` / `dev-console --library`
@@ -21,6 +33,7 @@ pub enum Intent {
     Finder,
     Vault(VaultCommand),
     Cliproxy(CliproxyCommand),
+    Mcp(McpCommand),
     /// `dev-console import bitwarden <file>`
     ImportBitwarden(String),
     /// `dev-console import project <dir>`: list what the folder defines, save nothing.
@@ -59,6 +72,11 @@ Usage:
                                store CLIProxyAPI's management key (read from stdin) in the
                                keyring, so a reset credit also clears the proxy's cooldown
   dev-console cliproxy status  check the management key and the account's reset credits
+  dev-console mcp run <name>   launch an enabled server with its vault bindings
+  dev-console mcp list         list the MCP server definitions kept for the agent tools
+  dev-console mcp sync [--dry-run] [--target claude|opencode|codex]
+                               write the enabled MCP servers into each tool's config; --dry-run
+                               prints the masked change instead of writing
   dev-console --version
   dev-console --help
 ";
@@ -97,6 +115,7 @@ where
             Some("status") | None => Intent::Cliproxy(CliproxyCommand::Status),
             _ => Intent::Help,
         },
+        "mcp" => parse_mcp(iter),
         "import" => {
             let kind = iter.next().map(|s| s.as_ref().to_string());
             match kind.as_deref() {
@@ -109,6 +128,53 @@ where
             }
         }
         // Unknown flags must never be interpreted as "run something".
+        _ => Intent::Help,
+    }
+}
+
+/// `mcp` arguments: `list`, or `sync` with an optional dry run and target.
+fn parse_mcp<I, S>(mut iter: I) -> Intent
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let Some(first) = iter.next() else {
+        return Intent::Mcp(McpCommand::List);
+    };
+    let first = first.as_ref().to_string();
+    let rest: Vec<String> = iter.map(|arg| arg.as_ref().to_string()).collect();
+    match first.as_str() {
+        "list" if rest.is_empty() => Intent::Mcp(McpCommand::List),
+        "run" if rest.len() == 1 => Intent::Mcp(McpCommand::Run(rest[0].clone())),
+        "sync" => {
+            let mut dry_run = false;
+            let mut target = None;
+            let mut index = 0;
+            while let Some(arg) = rest.get(index) {
+                match arg.as_str() {
+                    "--dry-run" => dry_run = true,
+                    "--target" => {
+                        index += 1;
+                        let Some(id) = rest.get(index) else {
+                            return Intent::Help;
+                        };
+                        match dev_console_core::mcp::Target::from_id(id) {
+                            Some(parsed) => target = Some(parsed),
+                            None => return Intent::Help,
+                        }
+                    }
+                    other => match other.strip_prefix("--target=") {
+                        Some(id) => match dev_console_core::mcp::Target::from_id(id) {
+                            Some(parsed) => target = Some(parsed),
+                            None => return Intent::Help,
+                        },
+                        None => return Intent::Help,
+                    },
+                }
+                index += 1;
+            }
+            Intent::Mcp(McpCommand::Sync { dry_run, target })
+        }
         _ => Intent::Help,
     }
 }
@@ -174,6 +240,51 @@ mod tests {
         );
         // The key is never an argument.
         assert_eq!(parse(["cliproxy", "set-management-key-now"]), Intent::Help);
+    }
+
+    #[test]
+    fn parses_the_mcp_subcommands() {
+        use dev_console_core::mcp::Target;
+        assert_eq!(parse(["mcp"]), Intent::Mcp(McpCommand::List));
+        assert_eq!(parse(["mcp", "list"]), Intent::Mcp(McpCommand::List));
+        assert_eq!(parse(["mcp", "list", "extra"]), Intent::Help);
+        assert_eq!(
+            parse(["mcp", "sync"]),
+            Intent::Mcp(McpCommand::Sync {
+                dry_run: false,
+                target: None
+            })
+        );
+        assert_eq!(
+            parse(["mcp", "sync", "--dry-run"]),
+            Intent::Mcp(McpCommand::Sync {
+                dry_run: true,
+                target: None
+            })
+        );
+        assert_eq!(
+            parse(["mcp", "sync", "--target", "codex"]),
+            Intent::Mcp(McpCommand::Sync {
+                dry_run: false,
+                target: Some(Target::Codex)
+            })
+        );
+        assert_eq!(
+            parse(["mcp", "sync", "--target=opencode", "--dry-run"]),
+            Intent::Mcp(McpCommand::Sync {
+                dry_run: true,
+                target: Some(Target::OpenCode)
+            })
+        );
+        for bad in [
+            vec!["mcp", "sync", "--target", "other"],
+            vec!["mcp", "sync", "--target"],
+            vec!["mcp", "sync", "--nope"],
+            vec!["mcp", "sync", "--target=claude", "extra"],
+            vec!["mcp", "import"],
+        ] {
+            assert_eq!(parse(bad.clone()), Intent::Help, "{bad:?}");
+        }
     }
 
     #[test]
