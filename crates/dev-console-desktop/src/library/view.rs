@@ -5,6 +5,7 @@
 //! (`docs/design/ui-revamp-scorecard.md`).
 
 use dev_console_core::models::{EntryDetails, EntryMeta, FieldDisplay, Kind};
+use dev_console_core::template::Template;
 use dev_console_core::time_format::{absolute_time, relative_time_now};
 use dev_console_core::validation::is_openable_url;
 use rune::{col, el, icon, row, text, Cursor, Cx, Drag, El, Key, Phase, ScrollSpec, Transition};
@@ -71,7 +72,7 @@ pub fn library_view(state: &Library, cx: &mut Cx<Library>) -> El {
         state
             .pending_run
             .as_ref()
-            .map(|target| dialogs::run(target, &look)),
+            .map(|target| dialogs::run(target, state.run_form.as_ref(), &look, &kit)),
         state
             .run_output
             .as_ref()
@@ -1183,6 +1184,57 @@ fn details_view(
                             .truncate(),
                     ),
             );
+        }
+        let template = Template::parse(details.command.as_deref().unwrap_or_default());
+        let parameters = template.parameters().len();
+        let secrets = template.secrets().len();
+        if parameters > 0 || secrets > 0 {
+            let mut hints = row()
+                .key("template-hint")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .label(format!(
+                    "This command uses {parameters} parameter(s) and {secrets} vault secret(s), filled in when it runs"
+                ));
+            if parameters > 0 {
+                hints = hints.child(widgets::badge(
+                    look,
+                    &format!(
+                        "{parameters} {}",
+                        if parameters == 1 {
+                            "parameter"
+                        } else {
+                            "parameters"
+                        }
+                    ),
+                    look.muted,
+                    look.raised,
+                ));
+            }
+            if secrets > 0 {
+                hints = hints.child(widgets::badge(
+                    look,
+                    &format!(
+                        "{secrets} {}",
+                        if secrets == 1 {
+                            "vault secret"
+                        } else {
+                            "vault secrets"
+                        }
+                    ),
+                    look.kind_secret,
+                    look.secret_soft,
+                ));
+            }
+            hints = hints.child(
+                text("Filled in when you run this command; secret values are never shown.")
+                    .font(ts::SM)
+                    .color(look.dim)
+                    .wrap(),
+            );
+            section = section.child(hints);
         }
         body = body.child(section);
     }

@@ -5,6 +5,10 @@ Every release of Dev Console, newest first. Each version matches a GitHub releas
 
 ## Unreleased
 
+### Added
+
+- Run commands with `{{param}}`, `{{param:default}}` and `{{param:one|two}}` placeholders. The Run dialog asks for each parameter, and secret references `{{secret:<name>}}` show whether they resolve, without ever displaying the value. The run is blocked with an inline message when the vault is locked or a named secret is missing, and every resolved secret value is replaced with `[REDACTED]` in the command output.
+
 ## 0.0.17 — 2026-12-13
 
 ### Added
