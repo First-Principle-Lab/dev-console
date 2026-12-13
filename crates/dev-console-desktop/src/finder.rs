@@ -15,6 +15,7 @@ use dev_console_core::finder_state::{displayed_query, next_selection, selected, 
 use dev_console_core::models::{
     CopyRequest, Kind, SearchRequest, SearchResponse, SearchResult, VaultState,
 };
+use dev_console_core::ports::{self, ListeningPort};
 use dev_console_core::services::{AppEvent, Effects};
 use dev_console_core::Surface;
 use rune::{
@@ -31,10 +32,19 @@ use crate::widgets;
 /// The id of the synthetic "unlock the vault" row the palette shows while the vault is locked.
 pub const UNLOCK_ID: &str = "__unlock_vault__";
 
+/// The prefix every synthetic port row's id carries, so Enter can tell it from a saved entry.
+pub const PORT_ID_PREFIX: &str = "port:";
+
 /// The status line after a copy. The value itself never appears: only what happened.
 pub const COPIED_COMMAND: &str = "Copied the command to the clipboard.";
 pub const COPIED_SECRET: &str = "Copied the secret to the clipboard.";
 pub const COPY_FAILED: &str = "Copy failed. Nothing was copied.";
+
+/// Where the palette reads live listening ports from. The real app scans `/proc`; a scripted test
+/// replaces it with a synthetic list, so no test ever looks at the host's ports.
+fn system_ports() -> dev_console_core::error::AppResult<Vec<ListeningPort>> {
+    ports::listening_ports(&[])
+}
 
 static OPEN_DETAILS: LazyLock<Chord> =
     LazyLock::new(|| Chord::parse("ctrl+o").expect("valid chord"));
@@ -46,6 +56,10 @@ pub struct Finder {
     exec: Exec<Finder>,
     pub query: TextEdit,
     pub results: Vec<SearchResult>,
+    /// The live ports a `:3000` or `port <text>` query matched, shown above the saved entries.
+    pub port_rows: Vec<ListeningPort>,
+    /// Where a port query's rows come from. Tests replace this with a synthetic list.
+    pub ports_source: fn() -> dev_console_core::error::AppResult<Vec<ListeningPort>>,
     pub selected_id: Option<String>,
     pub vault: Option<VaultState>,
     pub context: Option<FinderContext>,
@@ -81,6 +95,8 @@ impl Finder {
             exec,
             query,
             results: Vec::new(),
+            port_rows: Vec::new(),
+            ports_source: system_ports,
             selected_id: None,
             vault: Some(info.vault),
             context: info.finder_context,
@@ -94,9 +110,11 @@ impl Finder {
         finder
     }
 
-    /// The rows on screen: the results, plus the unlock prompt while the vault is locked.
+    /// The rows on screen: the port matches, then the results, and the unlock prompt while the
+    /// vault is locked.
     pub fn rows(&self) -> Vec<SearchResult> {
-        let mut rows = self.results.clone();
+        let mut rows: Vec<SearchResult> = self.port_rows.iter().map(port_result).collect();
+        rows.extend(self.results.iter().cloned());
         if self.vault.as_ref().is_some_and(|vault| !vault.unlocked) {
             rows.push(SearchResult {
                 id: UNLOCK_ID.into(),
@@ -120,11 +138,14 @@ impl Finder {
         selected(&rows, self.selected_id.as_deref()).cloned()
     }
 
-    /// Searches for the current query. Only the newest request's answer is applied.
+    /// Searches for the current query. Only the newest request's answer is applied. A port query
+    /// (`:3000` or `port <text>`) also reads the live listening ports through `ports_source`.
     pub fn search(&mut self) {
         self.request_id += 1;
         let id = self.request_id;
         let query = self.query.text.clone();
+        let wants_ports = ports::port_query(&query).is_some();
+        let ports_source = self.ports_source;
         self.loading = true;
         self.error = None;
         // A "Copied" line belongs to the query it happened for.
@@ -133,19 +154,29 @@ impl Finder {
         self.exec.clone().run(
             self,
             move || {
-                finder.search_entries(SearchRequest {
+                let response = finder.search_entries(SearchRequest {
                     query,
                     request_id: id,
                     limit: None,
-                })
+                });
+                let ports = if wants_ports {
+                    ports_source().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (response, ports)
             },
-            |state, response| state.apply_search(response),
+            |state, (response, ports)| state.apply_search_with_ports(response, ports),
         );
     }
 
     /// Paints a search answer, unless a newer search has been asked since or the answer was read
     /// from a vault that has locked since: the shipped `runSearch` guards.
     pub fn apply_search(&mut self, response: SearchResponse) {
+        self.apply_search_with_ports(response, Vec::new());
+    }
+
+    fn apply_search_with_ports(&mut self, response: SearchResponse, ports: Vec<ListeningPort>) {
         if response.request_id != self.request_id {
             return;
         }
@@ -160,8 +191,9 @@ impl Finder {
             return;
         }
         self.results = response.results;
-        self.selected_id =
-            next_selection(&self.results, self.selected_id.as_deref(), 0).map(str::to_owned);
+        self.port_rows = ports::search_ports(&ports, &self.query.text);
+        let rows = self.rows();
+        self.selected_id = next_selection(&rows, self.selected_id.as_deref(), 0).map(str::to_owned);
     }
 
     /// The id the next answer must carry to be painted.
@@ -218,6 +250,15 @@ impl Finder {
             self.unlock();
             return;
         }
+        if let Some(port) = self
+            .port_rows
+            .iter()
+            .find(|port| port_id(port.port) == entry.id)
+            .cloned()
+        {
+            self.copy_port(port);
+            return;
+        }
         let finder = self.hub.finder.clone();
         let hub = self.hub.clone();
         let request = CopyRequest {
@@ -249,6 +290,32 @@ impl Finder {
                         text
                     });
                 }
+            },
+        );
+    }
+
+    /// Enter on a port row: copy its localhost URL through the core clipboard owner, then hide the
+    /// palette exactly as a saved entry's copy does.
+    pub fn copy_port(&mut self, port: ListeningPort) {
+        let state = self.hub.state.clone();
+        let hub = self.hub.clone();
+        let url = port.url.clone();
+        let copy = url.clone();
+        let expiry = state.settings.get().clipboard_expiry_seconds;
+        self.exec.clone().run(
+            self,
+            move || {
+                state
+                    .clipboard
+                    .copy(Kind::Command, "port-url", &copy, expiry)
+            },
+            move |finder, outcome| match outcome {
+                Ok(_) => {
+                    finder.status = Some(format!("Copied {url}."));
+                    finder.error = None;
+                    hub.perform(finder.hub.finder.hide_self(Surface::Finder));
+                }
+                Err(error) => finder.error = Some(message(&error)),
             },
         );
     }
@@ -287,6 +354,7 @@ impl Finder {
         self.request_id += 1;
         self.query.clear();
         self.results.clear();
+        self.port_rows.clear();
         self.selected_id = None;
         self.error = None;
         self.loading = false;
@@ -377,6 +445,38 @@ impl Finder {
 
 fn row_key(id: &str) -> String {
     format!("finder-row-{id}")
+}
+
+fn port_id(port: u16) -> String {
+    format!("{PORT_ID_PREFIX}{port}")
+}
+
+/// A live port as a palette row: the port is the name, and the process, project and URL are the
+/// subtitle, so Enter's result is legible before it is copied.
+fn port_result(port: &ListeningPort) -> SearchResult {
+    let mut parts = vec!["Port".to_string()];
+    if let Some(process) = &port.process_name {
+        parts.push(process.clone());
+    }
+    if let Some(project) = &port.project {
+        parts.push(project.clone());
+    } else if let Some(cwd) = &port.cwd {
+        parts.push(widgets::short_path(cwd));
+    }
+    parts.push(port.url.clone());
+    SearchResult {
+        id: port_id(port.port),
+        kind: Kind::Command,
+        name: format!(":{}", port.port),
+        entry_type: "Port".into(),
+        tags: Vec::new(),
+        description: parts[1..].join("  ·  "),
+        completion: None,
+        pinned: false,
+        usage_count: 0,
+        last_used_at: None,
+        in_context: false,
+    }
 }
 
 /// Draws the palette.
@@ -548,6 +648,7 @@ fn results(state: &Finder, look: &Look) -> El {
 fn result_row(state: &Finder, look: &Look, entry: SearchResult, index: usize, total: usize) -> El {
     let active = state.selected_id.as_deref() == Some(entry.id.as_str());
     let system = entry.id == UNLOCK_ID;
+    let port = entry.id.starts_with(PORT_ID_PREFIX);
     let secret = entry.kind == Kind::Secret;
     let glyph = if system {
         row()
@@ -557,6 +658,14 @@ fn result_row(state: &Finder, look: &Look, entry: SearchResult, index: usize, to
             .radius(size::RADIUS)
             .fill(look.warn_soft)
             .child(icon(&icons::LOCK, 13.0).color(look.warn))
+    } else if port {
+        row()
+            .w(size::TILE_SM + 2.0)
+            .h(size::TILE_SM + 2.0)
+            .center()
+            .radius(size::RADIUS)
+            .fill(look.accent_soft)
+            .child(icon(&icons::TERMINAL, 13.0).color(look.accent))
     } else {
         widgets::kind_tile(look, secret, size::TILE_SM + 2.0)
     };

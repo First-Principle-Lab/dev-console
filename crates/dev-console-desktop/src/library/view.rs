@@ -22,7 +22,7 @@ pub fn library_view(state: &Library, cx: &mut Cx<Library>) -> El {
     let mut layer = Vec::new();
     let editing = state.editing.is_some();
     let has_selection = state.selected_id.is_some() || state.selected_suggestion.is_some();
-    let has_selection = has_selection || state.usage.open;
+    let has_selection = has_selection || state.usage.open || state.ports.open;
     let show_list = !state.narrow || (!editing && !has_selection);
     let show_detail = !state.narrow || has_selection || editing;
     // The panes are swapped and resized, never animated: a window the compositor resizes as it
@@ -83,6 +83,11 @@ pub fn library_view(state: &Library, cx: &mut Cx<Library>) -> El {
             .pending_reset
             .as_ref()
             .map(|target| dialogs::reset_credit(target, &look)),
+        state
+            .ports
+            .pending_stop
+            .as_ref()
+            .map(|target| dialogs::stop_port(target, &look)),
         state
             .import
             .as_ref()
@@ -295,6 +300,17 @@ fn toolbar(state: &Library, look: &Look, kit: &Kit) -> El {
             .child(
                 widgets::button_sm(
                     look,
+                    "open-ports",
+                    "Ports",
+                    Some(&icons::TERMINAL),
+                    Variant::Ghost,
+                )
+                .help("See the local TCP ports that are listening")
+                .on_press(|state: &mut Library| state.open_ports()),
+            )
+            .child(
+                widgets::button_sm(
+                    look,
                     "open-environment",
                     "Environment",
                     Some(&icons::ENVIRONMENT),
@@ -314,7 +330,7 @@ fn toolbar(state: &Library, look: &Look, kit: &Kit) -> El {
 }
 
 fn tab(state: &Library, look: &Look, kind: Kind, label: &'static str, count: Option<usize>) -> El {
-    let active = state.tab == kind && !state.usage.open;
+    let active = state.tab == kind && !state.usage.open && !state.ports.open;
     let mut chip = row()
         .key(if kind == Kind::Command {
             "tab-commands"
@@ -513,6 +529,9 @@ fn status(state: &Library, look: &Look) -> Option<El> {
 }
 
 fn detail_body(state: &Library, look: &Look, kit: &Kit, layer: &mut Vec<El>) -> El {
+    if state.ports.open {
+        return super::ports::view(state, look, kit);
+    }
     if state.usage.open {
         return super::usage::view(state, look);
     }

@@ -12,6 +12,7 @@ mod editor;
 mod environment;
 mod history;
 mod import;
+pub mod ports;
 pub mod settings;
 pub mod usage;
 mod view;
@@ -216,6 +217,9 @@ pub struct Library {
     pub usage: usage::Usage,
     /// Where the CLI Proxy dashboard reads history and limits. Tests replace this.
     pub usage_sources: usage::Sources,
+    pub ports: ports::Ports,
+    /// Where the Ports view reads `/proc` and stops processes. Tests replace this.
+    pub ports_sources: ports::Sources,
     pub query: TextEdit,
     pub entries: Vec<EntryMeta>,
     pub selected_id: Option<String>,
@@ -283,6 +287,8 @@ impl Library {
             tab: Kind::Command,
             usage: usage::Usage::default(),
             usage_sources: usage::Sources::default(),
+            ports: ports::Ports::default(),
+            ports_sources: ports::Sources::default(),
             query: TextEdit::new(String::new()),
             entries: Vec::new(),
             selected_id: None,
@@ -479,7 +485,7 @@ impl Library {
 
     /// Ctrl+1 / Ctrl+2 and the tab strip. Refused while an unsaved edit is open.
     pub fn select_tab(&mut self, next: Kind) -> bool {
-        if self.tab == next && !self.usage.open {
+        if self.tab == next && !self.usage.open && !self.ports.open {
             return false;
         }
         if self.draft_dirty() {
@@ -489,12 +495,18 @@ impl Library {
         self.editing = None;
         self.selected_suggestion = None;
         self.entry_options_open = false;
-        self.usage.open = false;
+        self.leave_views();
         self.tab = next;
         self.selected_id = None;
         self.details = None;
         self.load_list();
         true
+    }
+
+    /// Closes the full-window views (the CLI Proxy dashboard and Ports) without touching the list.
+    pub(crate) fn leave_views(&mut self) {
+        self.usage.open = false;
+        self.ports.open = false;
     }
 
     pub fn select(&mut self, id: &str) {
@@ -505,14 +517,14 @@ impl Library {
         self.editing = None;
         self.selected_suggestion = None;
         self.entry_options_open = false;
-        self.usage.open = false;
+        self.leave_views();
         self.selected_id = Some(id.to_owned());
         self.load_details(id.to_owned());
     }
 
     /// The narrow layout's "List" button: back from the detail pane.
     pub fn back_to_list(&mut self) {
-        self.usage.open = false;
+        self.leave_views();
         self.selected_id = None;
         self.selected_suggestion = None;
         self.entry_options_open = false;
@@ -521,7 +533,7 @@ impl Library {
 
     /// Ctrl+N and New: an empty draft on the current tab, in the selected command's project.
     pub fn start_new(&mut self) {
-        self.usage.open = false;
+        self.leave_views();
         if self.draft_dirty() {
             self.status = Some(BUSY_EDIT.into());
             return;
@@ -1199,7 +1211,7 @@ impl Library {
             return;
         }
         self.editing = None;
-        self.usage.open = false;
+        self.leave_views();
         self.tab = kind;
         match entry_id {
             Some(id) => {
@@ -1436,6 +1448,7 @@ impl Library {
             || self.import.is_some()
             || self.environment.is_some()
             || self.settings.is_some()
+            || self.ports.pending_stop.is_some()
     }
 
     /// Escape in the editor, from the window or from one of its fields. It leaves an editor
@@ -1515,6 +1528,9 @@ impl Library {
         } else if self.shortcut_matches("cliProxy", ev, tx) {
             tx.instant();
             self.open_usage();
+        } else if self.shortcut_matches("ports", ev, tx) {
+            tx.instant();
+            self.open_ports();
         } else {
             return false;
         }
@@ -1547,7 +1563,7 @@ impl Library {
                 self.request_close();
             }
             AppEvent::WindowIntent(intent) => {
-                self.usage.open = false;
+                self.leave_views();
                 self.selected_suggestion = None;
                 self.entry_options_open = false;
                 self.tab = intent.kind;

@@ -53,10 +53,11 @@ fn a_resting_library_shows_a_dozen_controls_however_many_rows_it_has() {
         .iter()
         .filter(|key| !key.starts_with("entry-row-"))
         .collect();
-    // Two tabs, the filter, New; the project heading; Copy, Run, Edit, Pin, Delete; the vault,
-    // Import, Environment and Settings. Twelve rows must not bring twelve sets of row buttons.
+    // Three tabs, the filter, New; the project heading; Copy, Run, Edit, Pin, Delete; the vault,
+    // Import, Ports, Environment and Settings. Twelve rows must not bring twelve sets of row
+    // buttons.
     assert!(
-        chrome.len() <= 15,
+        chrome.len() <= 16,
         "{} controls besides the rows: {chrome:?}",
         chrome.len()
     );
@@ -408,6 +409,14 @@ fn every_chord_settings_lists_is_one_the_window_answers() {
         assert!(library.shows(what), "Settings does not list {what:?}");
     }
     library.press("close-settings");
+    // The Ports shortcut opens the inspector; keep its read synthetic so this chord check never
+    // looks at the host's real ports.
+    library.apply(|state| {
+        state.ports_sources = dev_console_desktop::library::ports::Sources {
+            list: |_| Ok(Vec::new()),
+            stop: |_, _| Ok(()),
+        };
+    });
     let mut tx = Tx::default();
     for (_, what, chord) in ACTIONS {
         let key = chord.chars().last().unwrap();

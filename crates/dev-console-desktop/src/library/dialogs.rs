@@ -493,6 +493,38 @@ pub fn reset_credit(target: &super::usage::PendingReset, look: &Look) -> El {
     )
 }
 
+/// Stopping a listening process. The dialog names the process, its PID and its port before SIGTERM
+/// is sent, because the row's trash icon alone cannot say which process a reader is about to end.
+pub fn stop_port(target: &super::ports::PendingStop, look: &Look) -> El {
+    let process = if target.process.is_empty() {
+        "This process".to_string()
+    } else {
+        format!("“{}” (PID {})", target.process, target.pid)
+    };
+    shell(
+        look,
+        "port-stop-dialog",
+        "Stop this process?",
+        false,
+        vec![paragraph(
+            look,
+            &format!(
+                "{process} is listening on port {}. It receives SIGTERM, so it can save its work before exiting. Unsaved work is lost if it does not shut down cleanly.",
+                target.port
+            ),
+        )],
+        vec![
+            el().grow(1.0),
+            widgets::button(look, "cancel-port-stop", "Cancel", None, Variant::Default)
+                .on_press(|state: &mut Library| state.cancel_stop_port()),
+            widgets::button(look, "confirm-port-stop", "Stop process", None, Variant::Danger)
+                .fill(look.danger_soft)
+                .on_press(|state: &mut Library| state.confirm_stop_port()),
+        ],
+        |state: &mut Library| state.cancel_stop_port(),
+    )
+}
+
 pub fn unsaved(look: &Look) -> El {
     shell(
         look,

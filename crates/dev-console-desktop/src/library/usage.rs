@@ -75,6 +75,7 @@ impl Library {
         self.selected_id = None;
         self.details = None;
         self.selected_suggestion = None;
+        self.ports.open = false;
         self.usage.open = true;
         if self.usage.days == 0 {
             self.usage.days = 7;

@@ -8,6 +8,8 @@ Every release of Dev Console, newest first. Each version matches a GitHub releas
 ### Added
 
 - Run commands with `{{param}}`, `{{param:default}}` and `{{param:one|two}}` placeholders. The Run dialog asks for each parameter, and secret references `{{secret:<name>}}` show whether they resolve, without ever displaying the value. The run is blocked with an inline message when the vault is locked or a named secret is missing, and every resolved secret value is replaced with `[REDACTED]` in the command output.
+- Add a Ports view to the Library, also on Ctrl+4, that lists the local listening TCP ports from `/proc` with their bind address, process, PID and detected project, and lets you open or copy the localhost URL or stop a process after a confirmation that names it.
+- Find live listening ports from the Finder with `:3000` or `port <text>`; Enter copies the localhost URL.
 
 ## 0.0.17 — 2026-12-13
 

@@ -70,6 +70,7 @@ pub mod keybindings;
 pub mod keyring;
 pub mod models;
 pub mod paths;
+pub mod ports;
 pub mod project_history;
 pub mod projects;
 pub mod recovery;
