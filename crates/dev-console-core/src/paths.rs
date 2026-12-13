@@ -55,6 +55,30 @@ pub fn set_file_private(path: &std::path::Path) -> AppResult<()> {
     Ok(())
 }
 
+/// Replaces `path` with `bytes` atomically and privately: the new content is written to a
+/// temporary file beside the target with mode 0600, flushed to disk, then renamed over it.
+///
+/// Unlike [`crate::settings::atomic_write`] this never changes the permissions of the target's
+/// parent directory, because the target may be a file the user's other tools own (a proxy auth
+/// file in `~/.cli-proxy-api`, `~/.claude.json`, `~/.codex/config.toml`). A failure leaves the
+/// original file, and any temporary file is removed.
+pub fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> AppResult<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| AppError::Validation("missing parent directory".into()))?;
+    std::fs::create_dir_all(parent).map_err(|e| AppError::Other(e.to_string()))?;
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| AppError::Other(e.to_string()))?;
+    tmp.write_all(bytes)
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|e| AppError::Other(e.to_string()))?;
+    tmp.persist(path)
+        .map_err(|e| AppError::Other(e.error.to_string()))?;
+    Ok(())
+}
+
 pub fn database_path() -> AppResult<PathBuf> {
     Ok(ensure_dir(&data_dir()?)?.join("commands.sqlite3"))
 }

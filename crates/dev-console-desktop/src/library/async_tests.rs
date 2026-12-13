@@ -159,6 +159,14 @@ mod usage_refresh {
         panic!("a test that never confirms a reset spent a credit")
     }
 
+    fn no_control(_: &str, _: bool) -> AppResult<()> {
+        panic!("a test that never presses Enable or Disable wrote an auth file")
+    }
+
+    fn no_cooldown(_: &str) -> AppResult<()> {
+        panic!("a test that never clears a cooldown called the proxy")
+    }
+
     fn history(session: &str) -> CliproxyUsageResponse {
         CliproxyUsageResponse {
             accounts: Vec::new(),
@@ -182,6 +190,7 @@ mod usage_refresh {
                 id: Some(id.into()),
                 email: Some(email.into()),
                 plan: Some("plus".into()),
+                disabled: false,
             },
             limits: Some(dev_console_core::cliproxy::LimitLimits {
                 checked_at: "2026-11-12T10:00:00Z".into(),
@@ -190,6 +199,7 @@ mod usage_refresh {
                 reset_credits: None,
             }),
             limits_error: None,
+            proxy: None,
         }
     }
 
@@ -222,6 +232,8 @@ mod usage_refresh {
             local,
             limits: online,
             redeem: no_redeem,
+            set_disabled: no_control,
+            clear_cooldown: no_cooldown,
         };
         library.open_usage();
         assert!(library.usage.busy && library.usage.limits_busy);
@@ -256,6 +268,8 @@ mod usage_refresh {
             local,
             limits: first,
             redeem: no_redeem,
+            set_disabled: no_control,
+            clear_cooldown: no_cooldown,
         };
         library.open_usage();
         queue.flush(&mut library);
@@ -264,6 +278,8 @@ mod usage_refresh {
             local,
             limits: second,
             redeem: no_redeem,
+            set_disabled: no_control,
+            clear_cooldown: no_cooldown,
         };
         library.refresh_usage();
         assert!(queue.step(&mut library), "the history answer lands");
@@ -295,6 +311,8 @@ mod usage_refresh {
             local,
             limits: online,
             redeem: no_redeem,
+            set_disabled: no_control,
+            clear_cooldown: no_cooldown,
         };
         library.refresh_usage();
         library.refresh_usage();
@@ -330,6 +348,8 @@ mod usage_refresh {
             local,
             limits: online,
             redeem: no_redeem,
+            set_disabled: no_control,
+            clear_cooldown: no_cooldown,
         };
         library.usage.data = Some(history("synthetic-kept"));
         library.refresh_limits();
@@ -377,6 +397,8 @@ mod usage_refresh {
             local,
             limits: online,
             redeem,
+            set_disabled: no_control,
+            clear_cooldown: no_cooldown,
         };
         let mut data = history("synthetic-local");
         let mut first = account_limits("codex-first.json", "first@example.com");

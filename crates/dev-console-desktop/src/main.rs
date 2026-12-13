@@ -20,6 +20,7 @@ fn main() {
         ),
         Intent::Vault(command) => control::run(command),
         Intent::Cliproxy(command) => control::run_cliproxy(command),
+        Intent::Mcp(command) => control::run_mcp(command),
         Intent::ImportBitwarden(file) => control::run_import(&file),
         Intent::ScanProject { dir } => control::run_project(&dir, false),
         Intent::ImportProject { dir } => control::run_project(&dir, true),

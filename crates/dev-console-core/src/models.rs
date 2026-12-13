@@ -272,6 +272,9 @@ pub struct RunRequest {
     pub id: String,
     pub expected_revision: i64,
     pub approved: bool,
+    /// Values for the command's `{{param}}` placeholders, by name. Empty for a command without
+    /// them. Resolved `{{secret:<name>}}` values are never accepted here: they come from the vault.
+    pub params: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

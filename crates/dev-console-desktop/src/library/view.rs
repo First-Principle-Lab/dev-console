@@ -5,12 +5,13 @@
 //! (`docs/design/ui-revamp-scorecard.md`).
 
 use dev_console_core::models::{EntryDetails, EntryMeta, FieldDisplay, Kind};
+use dev_console_core::template::Template;
 use dev_console_core::time_format::{absolute_time, relative_time_now};
 use dev_console_core::validation::is_openable_url;
 use rune::{col, el, icon, row, text, Cursor, Cx, Drag, El, Key, Phase, ScrollSpec, Transition};
 use rune_kit::{Kit, Menu, MenuItem, Placement, TextInput};
 
-use super::{dialogs, editor, environment, history, import, settings, Library};
+use super::{dialogs, editor, environment, history, import, mcp, settings, Library};
 use crate::icons;
 use crate::theme::{size, text as ts, Look};
 use crate::widgets::{self, Tone, Variant};
@@ -21,7 +22,7 @@ pub fn library_view(state: &Library, cx: &mut Cx<Library>) -> El {
     let mut layer = Vec::new();
     let editing = state.editing.is_some();
     let has_selection = state.selected_id.is_some() || state.selected_suggestion.is_some();
-    let has_selection = has_selection || state.usage.open;
+    let has_selection = has_selection || state.usage.open || state.ports.open;
     let show_list = !state.narrow || (!editing && !has_selection);
     let show_detail = !state.narrow || has_selection || editing;
     // The panes are swapped and resized, never animated: a window the compositor resizes as it
@@ -71,7 +72,7 @@ pub fn library_view(state: &Library, cx: &mut Cx<Library>) -> El {
         state
             .pending_run
             .as_ref()
-            .map(|target| dialogs::run(target, &look)),
+            .map(|target| dialogs::run(target, state.run_form.as_ref(), &look, &kit)),
         state
             .run_output
             .as_ref()
@@ -83,6 +84,11 @@ pub fn library_view(state: &Library, cx: &mut Cx<Library>) -> El {
             .as_ref()
             .map(|target| dialogs::reset_credit(target, &look)),
         state
+            .ports
+            .pending_stop
+            .as_ref()
+            .map(|target| dialogs::stop_port(target, &look)),
+        state
             .import
             .as_ref()
             .map(|panel| import::view(panel, &look, &kit)),
@@ -90,6 +96,10 @@ pub fn library_view(state: &Library, cx: &mut Cx<Library>) -> El {
             .environment
             .as_ref()
             .map(|panel| environment::view(state, panel, &look)),
+        state
+            .mcp
+            .as_ref()
+            .map(|panel| mcp::view(state, panel, &look, &kit)),
         state
             .settings
             .as_ref()
@@ -294,6 +304,17 @@ fn toolbar(state: &Library, look: &Look, kit: &Kit) -> El {
             .child(
                 widgets::button_sm(
                     look,
+                    "open-ports",
+                    "Ports",
+                    Some(&icons::TERMINAL),
+                    Variant::Ghost,
+                )
+                .help("See the local TCP ports that are listening")
+                .on_press(|state: &mut Library| state.open_ports()),
+            )
+            .child(
+                widgets::button_sm(
+                    look,
                     "open-environment",
                     "Environment",
                     Some(&icons::ENVIRONMENT),
@@ -313,7 +334,7 @@ fn toolbar(state: &Library, look: &Look, kit: &Kit) -> El {
 }
 
 fn tab(state: &Library, look: &Look, kind: Kind, label: &'static str, count: Option<usize>) -> El {
-    let active = state.tab == kind && !state.usage.open;
+    let active = state.tab == kind && !state.usage.open && !state.ports.open;
     let mut chip = row()
         .key(if kind == Kind::Command {
             "tab-commands"
@@ -512,6 +533,9 @@ fn status(state: &Library, look: &Look) -> Option<El> {
 }
 
 fn detail_body(state: &Library, look: &Look, kit: &Kit, layer: &mut Vec<El>) -> El {
+    if state.ports.open {
+        return super::ports::view(state, look, kit);
+    }
     if state.usage.open {
         return super::usage::view(state, look);
     }
@@ -1183,6 +1207,57 @@ fn details_view(
                             .truncate(),
                     ),
             );
+        }
+        let template = Template::parse(details.command.as_deref().unwrap_or_default());
+        let parameters = template.parameters().len();
+        let secrets = template.secrets().len();
+        if parameters > 0 || secrets > 0 {
+            let mut hints = row()
+                .key("template-hint")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .label(format!(
+                    "This command uses {parameters} parameter(s) and {secrets} vault secret(s), filled in when it runs"
+                ));
+            if parameters > 0 {
+                hints = hints.child(widgets::badge(
+                    look,
+                    &format!(
+                        "{parameters} {}",
+                        if parameters == 1 {
+                            "parameter"
+                        } else {
+                            "parameters"
+                        }
+                    ),
+                    look.muted,
+                    look.raised,
+                ));
+            }
+            if secrets > 0 {
+                hints = hints.child(widgets::badge(
+                    look,
+                    &format!(
+                        "{secrets} {}",
+                        if secrets == 1 {
+                            "vault secret"
+                        } else {
+                            "vault secrets"
+                        }
+                    ),
+                    look.kind_secret,
+                    look.secret_soft,
+                ));
+            }
+            hints = hints.child(
+                text("Run fills in the placeholders. Copy keeps them unchanged.")
+                    .font(ts::SM)
+                    .color(look.dim)
+                    .wrap(),
+            );
+            section = section.child(hints);
         }
         body = body.child(section);
     }

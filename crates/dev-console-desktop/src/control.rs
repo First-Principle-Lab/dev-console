@@ -22,7 +22,7 @@ use crate::hub::Hub;
 use dev_console_core::services::WindowCommand;
 use serde::{Deserialize, Serialize};
 
-use crate::cli::{CliproxyCommand, VaultCommand};
+use crate::cli::{CliproxyCommand, McpCommand, VaultCommand};
 
 use dev_console_core::error::{AppError, AppResult};
 use dev_console_core::models::{EntriesChanged, VaultState};
@@ -711,4 +711,144 @@ pub fn run_cliproxy(command: CliproxyCommand) -> AppResult<i32> {
         }
     }
     Ok(if management.is_ok() { 0 } else { 1 })
+}
+
+fn mcp_vault() -> AppResult<dev_console_core::vault::VaultService> {
+    let vault = dev_console_core::vault::VaultService::new(
+        dev_console_core::paths::vault_path()?,
+        dev_console_core::paths::lock_flag_path()?,
+        dev_console_core::vault::Credential::FromKeyring,
+    );
+    vault.bootstrap();
+    Ok(vault)
+}
+
+/// `dev-console mcp list` and `dev-console mcp sync [--dry-run] [--target …]`.
+///
+/// The list and the dry run read local files only. A real sync opens the vault (when a definition
+/// binds a secret) and writes each target config; nothing it prints contains a secret value.
+pub fn run_mcp(command: McpCommand) -> AppResult<i32> {
+    use dev_console_core::mcp::{self, McpStore, Target};
+    let store = McpStore::default_path()?;
+    let servers = store.load()?;
+    match command {
+        McpCommand::Run(name) => {
+            use std::os::unix::process::CommandExt;
+            let server = servers
+                .iter()
+                .find(|server| server.name == name && server.enabled)
+                .ok_or_else(|| AppError::Validation("MCP server is missing or disabled".into()))?;
+            mcp::validate(server)?;
+            let vault = mcp_vault()?;
+            let env = mcp::resolved_env(server, &|name| mcp::vault_secret(&vault, name))?;
+            // Preserve the client's stdin/stdout for MCP. Never pass a secret as an argument.
+            let error = std::process::Command::new(&server.command)
+                .args(&server.args)
+                .envs(env)
+                .exec();
+            Err(AppError::Execution(format!(
+                "Could not start MCP server: {error}"
+            )))
+        }
+        McpCommand::List => {
+            if servers.is_empty() {
+                println!(
+                    "No MCP servers kept yet. Add them in Dev Console -> Settings -> MCP servers."
+                );
+                return Ok(EXIT_OK);
+            }
+            for server in &servers {
+                let args = if server.args.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", server.args.join(" "))
+                };
+                let vault = if server.secret_env.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "  vault: {}",
+                        server
+                            .secret_env
+                            .iter()
+                            .map(|(variable, secret)| format!("{variable}={secret}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                println!(
+                    "{:<20} {:<8} {}{}{}",
+                    server.name,
+                    if server.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    server.command,
+                    args,
+                    vault
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        McpCommand::Sync { dry_run, target } => {
+            let targets: Vec<Target> = match target {
+                Some(target) => vec![target],
+                None => Target::ALL.to_vec(),
+            };
+            if dry_run {
+                for target in targets {
+                    let preview = mcp::preview(target, &servers)?;
+                    println!("{} ({})", preview.target.label(), preview.path.display());
+                    if preview.block.trim().is_empty() {
+                        println!("  nothing to write: no server is enabled");
+                    } else {
+                        for line in preview.block.lines() {
+                            println!("  {line}");
+                        }
+                    }
+                    if !preview.kept.is_empty() {
+                        println!("  kept as they are: {}", preview.kept.join(", "));
+                    }
+                }
+                return Ok(EXIT_OK);
+            }
+            // Bound secrets are resolved from the same vault the app uses. A locked vault only
+            // matters when a definition actually binds one.
+            let vault = mcp_vault()?;
+            let mut failed = false;
+            for target in targets {
+                match mcp::sync(target, &servers, &|name| mcp::vault_secret(&vault, name)) {
+                    Ok(outcome) if !outcome.changed => println!(
+                        "{}: already up to date ({})",
+                        outcome.target.label(),
+                        outcome.path.display()
+                    ),
+                    Ok(outcome) => {
+                        let backup = outcome
+                            .backup
+                            .as_ref()
+                            .map(|backup| format!("; backup {}", backup.display()))
+                            .unwrap_or_default();
+                        println!(
+                            "{}: wrote {} {} to {}{backup}",
+                            outcome.target.label(),
+                            outcome.synced.len(),
+                            if outcome.synced.len() == 1 {
+                                "server"
+                            } else {
+                                "servers"
+                            },
+                            outcome.path.display()
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("dev-console: {}: {error}", target.label());
+                        failed = true;
+                    }
+                }
+            }
+            Ok(if failed { EXIT_ERROR } else { EXIT_OK })
+        }
+    }
 }

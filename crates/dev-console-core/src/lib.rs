@@ -47,6 +47,11 @@
 //! the two surfaces a window is allowed to talk to. They are separate types rather than a mode flag,
 //! so "the palette can decrypt nothing" is a property of the program; each surface declares its
 //! operations as a const, and a compile-time check refuses a privileged name on the palette's list.
+//!
+//! A saved command may also name values that only exist at run time: [`template`] parses
+//! `{{param}}` placeholders and `{{secret:<name>}}` vault references, builds the command once at
+//! execution from the values the person supplied and the unlocked vault, and redacts every resolved
+//! secret value from captured output before it leaves the domain layer.
 
 pub mod argv;
 pub mod auth;
@@ -63,8 +68,10 @@ pub mod history;
 pub mod import;
 pub mod keybindings;
 pub mod keyring;
+pub mod mcp;
 pub mod models;
 pub mod paths;
+pub mod ports;
 pub mod project_history;
 pub mod projects;
 pub mod recovery;
@@ -73,6 +80,7 @@ pub mod search;
 pub mod services;
 pub mod settings;
 pub mod state;
+pub mod template;
 #[doc(hidden)]
 pub mod testing;
 pub mod theme;
