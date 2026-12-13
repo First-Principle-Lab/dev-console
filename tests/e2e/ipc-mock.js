@@ -493,7 +493,7 @@
     return records;
   }
 
-  function cliproxyLimits() {
+  function cliproxyLimits(sessionUsed = 34, weeklyUsed = 9, availableCount = 3) {
     const nowMs = Date.now();
     return {
       checkedAt: new Date(nowMs).toISOString(),
@@ -503,7 +503,7 @@
           id: 'session',
           kind: 'session',
           label: 'Session',
-          usedPercent: 34,
+          usedPercent: sessionUsed,
           windowDurationMins: 300,
           resetsAt: new Date(nowMs + 205 * MINUTE_MS).toISOString()
         },
@@ -511,12 +511,12 @@
           id: 'weekly',
           kind: 'weekly',
           label: 'Weekly',
-          usedPercent: 9,
+          usedPercent: weeklyUsed,
           windowDurationMins: 10_080,
           resetsAt: new Date(nowMs + 5.5 * DAY_MS).toISOString()
         }
       ],
-      resetCredits: { availableCount: 3 }
+      resetCredits: { availableCount }
     };
   }
 
@@ -525,17 +525,39 @@
     // A seeded delay holds the first answer pending, as a slow read would.
     if (cliproxy.delayMs) await new Promise((resolve) => setTimeout(resolve, cliproxy.delayMs));
     if (cliproxy.fail) throw new Error(cliproxy.fail);
+    if (Array.isArray(cliproxy.accounts)) {
+      return {
+        accounts: cliproxy.accounts,
+        limitsError: null,
+        records: cliproxyRecords(payload.since, payload.until)
+      };
+    }
     if (cliproxy.limitsError) {
       return {
-        account: { email: 'user@example.com', plan: 'plus' },
-        limits: null,
-        limitsError: cliproxy.limitsError,
+        accounts: [
+          {
+            account: { id: 'codex-first.json', email: 'user@example.com', plan: 'plus' },
+            limits: null,
+            limitsError: cliproxy.limitsError
+          }
+        ],
+        limitsError: null,
         records: cliproxyRecords(payload.since, payload.until)
       };
     }
     return {
-      account: { email: 'user@example.com', plan: 'plus' },
-      limits: cliproxyLimits(),
+      accounts: [
+        {
+          account: { id: 'codex-first.json', email: 'user@example.com', plan: 'plus' },
+          limits: cliproxyLimits(34, 9, 3),
+          limitsError: null
+        },
+        {
+          account: { id: 'codex-second.json', email: 'second@example.com', plan: 'plus' },
+          limits: cliproxyLimits(12, 25, 1),
+          limitsError: null
+        }
+      ],
       limitsError: null,
       records: cliproxyRecords(payload.since, payload.until)
     };

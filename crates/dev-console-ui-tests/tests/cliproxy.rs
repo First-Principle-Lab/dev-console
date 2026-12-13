@@ -23,7 +23,7 @@ fn fake_sources() -> Sources {
     }
 }
 
-fn no_redeem(_: &str) -> AppResult<ResetCreditResult> {
+fn no_redeem(_: &str, _: &str) -> AppResult<ResetCreditResult> {
     panic!("a test that never confirms a reset spent a credit")
 }
 
@@ -63,10 +63,15 @@ fn usage_navigation_refresh_and_return_to_commands() {
     assert!(stage.state().usage.by_time);
     assert!(stage.press("usage-metric-2"));
     assert!(stage.has("cliproxy-limits"));
-    assert!(stage.has("usage-limit-session"));
+    assert!(stage.has("usage-limit-0-session"));
+    assert!(stage.has("usage-limit-1-session"));
     assert_eq!(
-        stage.text_of("usage-account").as_deref(),
+        stage.text_of("usage-account-0").as_deref(),
         Some("synthetic@example.com")
+    );
+    assert_eq!(
+        stage.text_of("usage-account-1").as_deref(),
+        Some("second@example.com")
     );
     assert!(!stage.has("usage-periods"));
     assert!(!stage.has("usage-chart"));
@@ -186,7 +191,7 @@ fn local_totals_are_visible_while_online_limits_are_pending() {
     let mut stage = profile.library();
     stage.apply(|s| {
         let mut data = dev_console_ui_tests::usage_fixture();
-        data.limits = None;
+        data.accounts.clear();
         s.usage.data = Some(data);
         s.usage.limits_busy = true;
         s.open_usage();
@@ -221,7 +226,7 @@ fn refresh_on_the_limits_tab_reads_only_limits() {
     fn limits() -> CliproxyLimits {
         ONLINE.fetch_add(1, Ordering::SeqCst);
         let mut data = dev_console_ui_tests::usage_fixture();
-        data.limits.as_mut().unwrap().plan = Some("refreshed".into());
+        data.accounts[0].limits.as_mut().unwrap().plan = Some("refreshed".into());
         data.limits_snapshot()
     }
     let profile = Profile::new("usage-limits-only");
@@ -246,12 +251,7 @@ fn refresh_on_the_limits_tab_reads_only_limits() {
     assert_eq!(ONLINE.load(Ordering::SeqCst), 1);
     assert!(!stage.state().usage.limits_busy);
     assert_eq!(
-        stage
-            .state()
-            .usage
-            .data
-            .as_ref()
-            .unwrap()
+        stage.state().usage.data.as_ref().unwrap().accounts[0]
             .limits
             .as_ref()
             .unwrap()
@@ -269,12 +269,17 @@ fn refresh_on_the_limits_tab_reads_only_limits() {
 #[test]
 fn banked_reset_credits_are_spent_only_after_confirmation() {
     use std::sync::Mutex;
-    static REDEEMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static REDEEMED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
     fn with_credits() -> CliproxyUsageResponse {
         let mut data = dev_console_ui_tests::usage_fixture();
-        data.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
+        data.accounts[0].limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
+            available_count: 1,
+            next_credit_id: Some("synthetic-credit-first".into()),
+            next_expires_at: None,
+        });
+        data.accounts[1].limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
             available_count: 2,
-            next_credit_id: Some("synthetic-credit".into()),
+            next_credit_id: Some("synthetic-credit-second".into()),
             next_expires_at: None,
         });
         data
@@ -285,8 +290,11 @@ fn banked_reset_credits_are_spent_only_after_confirmation() {
     fn limits() -> CliproxyLimits {
         with_credits().limits_snapshot()
     }
-    fn redeem(credit_id: &str) -> AppResult<ResetCreditResult> {
-        REDEEMED.lock().unwrap().push(credit_id.to_string());
+    fn redeem(account_id: &str, credit_id: &str) -> AppResult<ResetCreditResult> {
+        REDEEMED
+            .lock()
+            .unwrap()
+            .push((account_id.to_string(), credit_id.to_string()));
         Ok(ResetCreditResult {
             outcome: ResetCreditOutcome::NothingToReset,
             warning: None,
@@ -304,18 +312,28 @@ fn banked_reset_credits_are_spent_only_after_confirmation() {
         s.open_usage();
     });
     assert!(stage.press("usage-metric-2"));
-    assert!(stage.has("usage-reset-credits"));
+    assert!(stage.has("usage-reset-credits-0"));
+    assert!(stage.has("usage-reset-credits-1"));
     assert!(stage.shows("2 reset credits banked"));
-    assert!(stage.press("usage-use-reset"));
+    assert!(stage.press("usage-use-reset-1"));
     assert!(stage.has("reset-dialog"));
+    assert!(stage.shows("second@example.com"));
     assert!(stage.press("cancel-reset"));
     assert!(!stage.has("reset-dialog"));
     assert!(REDEEMED.lock().unwrap().is_empty());
-    assert!(stage.press("usage-use-reset"));
+    assert!(stage.press("usage-use-reset-1"));
     assert!(stage.press("confirm-reset"));
     assert!(!stage.has("reset-dialog"));
-    assert_eq!(*REDEEMED.lock().unwrap(), ["synthetic-credit"]);
-    // The backend's answer is what the dashboard reports, not an assumed success.
+    assert_eq!(
+        *REDEEMED.lock().unwrap(),
+        [(
+            "codex-synthetic-2.json".to_string(),
+            "synthetic-credit-second".to_string()
+        )]
+    );
+    // The backend's answer is shown on the account that redeemed the credit.
+    assert!(!stage.has("usage-reset-message-0"));
+    assert!(stage.has("usage-reset-message-1"));
     assert!(stage.shows("Nothing to reset right now."));
 }
 
@@ -325,7 +343,7 @@ fn an_account_without_credits_says_so_and_offers_no_reset() {
     let mut stage = profile.library();
     stage.apply(|s| {
         let mut data = dev_console_ui_tests::usage_fixture();
-        data.limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
+        data.accounts[0].limits.as_mut().unwrap().reset_credits = Some(ResetCredits {
             available_count: 0,
             next_credit_id: None,
             next_expires_at: None,
@@ -335,5 +353,30 @@ fn an_account_without_credits_says_so_and_offers_no_reset() {
         s.usage.metric = 2;
     });
     assert!(stage.shows("No reset credits banked"));
-    assert!(!stage.has("usage-use-reset"));
+    assert!(!stage.has("usage-use-reset-0"));
+}
+
+#[test]
+fn one_failing_account_does_not_hide_other_connected_accounts() {
+    let profile = Profile::new("usage-partial-error");
+    let mut stage = profile.library();
+    stage.apply(|s| {
+        let mut data = dev_console_ui_tests::usage_fixture();
+        data.accounts[0].limits = None;
+        data.accounts[0].limits_error =
+            Some("Codex limits: the Codex token was rejected (401)".into());
+        s.usage.data = Some(data);
+        s.open_usage();
+        s.usage.metric = 2;
+    });
+    assert_eq!(
+        stage.text_of("usage-account-0").as_deref(),
+        Some("synthetic@example.com")
+    );
+    assert!(stage.shows("the Codex token was rejected (401)"));
+    assert_eq!(
+        stage.text_of("usage-account-1").as_deref(),
+        Some("second@example.com")
+    );
+    assert!(stage.has("usage-limit-1-session"));
 }
