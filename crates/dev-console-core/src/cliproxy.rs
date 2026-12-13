@@ -25,6 +25,16 @@
 //!
 //! Nothing here logs, prints or stores the access token or the management key: both are sent to
 //! curl over stdin, never in process arguments.
+//!
+//! Every Codex auth file is discovered, disabled ones included, so the Limits view can show them
+//! and offer to re-enable them. Disabled accounts skip the upstream limits request. When the
+//! management key is stored, one `auth-files` read adds the proxy's live status for each account
+//! (disabled, cooldown/unavailable, why, and when it retries). That read is optional: no key, or a
+//! proxy that is not answering, leaves the limits exactly as before.
+//!
+//! Two account controls write: [`set_account_disabled`] flips `"disabled"` in the account's auth
+//! file (atomically, 0600, every other field untouched) and [`clear_account_cooldown`] asks the
+//! proxy to drop the account's cooldown. Neither ever reads a token into a log.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -94,6 +104,10 @@ pub struct AccountLimits {
     pub account: Account,
     pub limits: Option<LimitLimits>,
     pub limits_error: Option<String>,
+    /// The proxy's own view of the account, when a management key is stored and the proxy
+    /// answers. `None` means the limits were read without that extra source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyAccountStatus>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -104,6 +118,71 @@ pub struct Account {
     pub id: Option<String>,
     pub email: Option<String>,
     pub plan: Option<String>,
+    /// Disabled in the proxy: still listed here so it can be re-enabled from Dev Console.
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+/// What CLIProxyAPI's management API says about one auth file, when its key is stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyAccountStatus {
+    pub disabled: bool,
+    /// The proxy is routing around the account (a cooldown, an error or an exhausted quota).
+    #[serde(default)]
+    pub unavailable: bool,
+    #[serde(default)]
+    pub quota_exceeded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
+    /// When the proxy will try the account again, as RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_after: Option<String>,
+}
+
+impl ProxyAccountStatus {
+    /// Reads one `auth-files` entry. The proxy's field names have moved between versions, so the
+    /// usual spellings are all accepted and an entry with none of them is simply "active".
+    pub fn from_file(file: &Value) -> Self {
+        let text = |key: &str| file.get(key).and_then(Value::as_str);
+        let flag = |key: &str| file.get(key).and_then(Value::as_bool);
+        let status = text("status")
+            .or_else(|| text("state"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let status_says = |word: &str| status.split(['_', ' ', '-']).any(|part| part == word);
+        let disabled = flag("disabled").unwrap_or_else(|| status_says("disabled"));
+        let quota_exceeded = flag("quota_exceeded")
+            .unwrap_or_else(|| status_says("quota") || status.contains("quota_exceeded"));
+        let unavailable = flag("unavailable").unwrap_or_else(|| {
+            quota_exceeded
+                || status.contains("rate_limited")
+                || ["unavailable", "cooldown", "error", "exhausted"]
+                    .iter()
+                    .any(|word| status_says(word))
+        });
+        let status_message = text("status_message")
+            .or_else(|| text("message"))
+            .or_else(|| text("error"))
+            .filter(|message| !message.trim().is_empty())
+            .map(str::to_string);
+        let next_retry_after = file
+            .get("next_retry_after")
+            .or_else(|| file.get("next_retry_at"))
+            .and_then(|value| match value {
+                Value::String(text) => Some(text.clone()),
+                // Epoch seconds, the other shape the proxy has used.
+                Value::Number(number) => number.as_f64().and_then(iso_from_epoch_seconds),
+                _ => None,
+            });
+        Self {
+            disabled,
+            unavailable,
+            quota_exceeded,
+            status_message,
+            next_retry_after,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +303,8 @@ struct CodexAuth {
     account_id: Option<String>,
     email: Option<String>,
     plan: Option<String>,
+    /// Disabled in the proxy. Its limits are not fetched; it is listed so it can be re-enabled.
+    disabled: bool,
 }
 
 impl CodexAuth {
@@ -232,11 +313,12 @@ impl CodexAuth {
             id: Some(self.id.clone()),
             email: self.email.clone(),
             plan: self.plan.clone(),
+            disabled: self.disabled,
         }
     }
 }
 
-/// Every non-disabled Codex auth file under `~/.cli-proxy-api`.
+/// Every Codex auth file under `~/.cli-proxy-api`, disabled ones included.
 fn read_codex_auths() -> AppResult<Vec<CodexAuth>> {
     read_codex_auths_in(&home()?.join(".cli-proxy-api"))
 }
@@ -271,13 +353,14 @@ fn read_codex_auths_in(dir: &Path) -> AppResult<Vec<CodexAuth>> {
         if !is_codex {
             continue;
         }
-        if value.get("disabled").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        let Some(token) = value.get("access_token").and_then(Value::as_str) else {
-            continue;
-        };
-        if token.is_empty() {
+        let disabled = value.get("disabled").and_then(Value::as_bool) == Some(true);
+        let token = value
+            .get("access_token")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        // A disabled file can be re-enabled before its token is refreshed, so it is still listed;
+        // an enabled file without a token has nothing to ask the backend with.
+        if token.is_empty() && !disabled {
             continue;
         }
         auths.push(CodexAuth {
@@ -295,6 +378,7 @@ fn read_codex_auths_in(dir: &Path) -> AppResult<Vec<CodexAuth>> {
                 .get("plan_type")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            disabled,
         });
     }
     if auths.is_empty() {
@@ -587,11 +671,11 @@ fn stored_management_key() -> Result<String, String> {
 
 /// Tells the proxy the account is usable again, as T3 Code does after a reset, so it stops
 /// routing around the account's cooldown.
-fn clear_proxy_cooldown(auth: &CodexAuth) -> Result<(), String> {
+fn reset_quota(account_id: &str) -> Result<(), String> {
     let key = stored_management_key()?;
     let files = management("auth-files", &key, None)?;
-    let index = proxy_auth_index(&files, &auth.id)
-        .ok_or_else(|| format!("the proxy does not list {}", auth.id))?;
+    let index = proxy_auth_index(&files, account_id)
+        .ok_or_else(|| format!("the proxy does not list {account_id}"))?;
     management(
         "reset-quota",
         &key,
@@ -600,10 +684,87 @@ fn clear_proxy_cooldown(auth: &CodexAuth) -> Result<(), String> {
     .map(drop)
 }
 
+fn clear_proxy_cooldown(auth: &CodexAuth) -> Result<(), String> {
+    reset_quota(&auth.id)
+}
+
+/// Clears CLIProxyAPI's cooldown for `account_id`, so it routes to the account again at once.
+///
+/// Needs the management key from the keyring (`dev-console cliproxy set-management-key`).
+pub fn clear_account_cooldown(account_id: &str) -> AppResult<()> {
+    reset_quota(account_id).map_err(AppError::Other)
+}
+
+/// The auth file a proxy account id names. The id is a file name in `~/.cli-proxy-api`, and
+/// anything with a path separator is refused so a caller cannot reach another file.
+fn auth_file_path(dir: &Path, account_id: &str) -> AppResult<PathBuf> {
+    let plain = !account_id.is_empty()
+        && account_id != "."
+        && account_id != ".."
+        && !account_id.contains(['/', '\\', '\0']);
+    if !plain {
+        return Err(AppError::Validation(
+            "an account id is one auth file name in ~/.cli-proxy-api".into(),
+        ));
+    }
+    Ok(dir.join(account_id))
+}
+
+/// Enables or disables one proxy account by rewriting `"disabled"` in its auth file.
+///
+/// Every other field is preserved, the write is atomic, and the file stays 0600. The token in the
+/// file is never read out, logged or returned.
+pub fn set_account_disabled(account_id: &str, disabled: bool) -> AppResult<()> {
+    set_account_disabled_in(&home()?.join(".cli-proxy-api"), account_id, disabled)
+}
+
+fn set_account_disabled_in(dir: &Path, account_id: &str, disabled: bool) -> AppResult<()> {
+    let path = auth_file_path(dir, account_id)?;
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        AppError::Other(format!(
+            "cannot read {}: {error}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ))
+    })?;
+    let mut value: Value = serde_json::from_str(&text)
+        .map_err(|_| AppError::Validation("the account's auth file is not valid JSON".into()))?;
+    let object = value.as_object_mut().ok_or_else(|| {
+        AppError::Validation("the account's auth file is not a JSON object".into())
+    })?;
+    object.insert("disabled".into(), Value::Bool(disabled));
+    let mut serialized = serde_json::to_string_pretty(&value)?;
+    serialized.push('\n');
+    crate::paths::write_private_atomic(&path, serialized.as_bytes())
+}
+
+/// Every account the proxy lists, with its live status, keyed by both the entry's `id` and its
+/// `name`. `None` whenever the key is not stored or the proxy cannot be asked: limits must never
+/// depend on this.
+fn proxy_statuses() -> Option<std::collections::BTreeMap<String, ProxyAccountStatus>> {
+    let key = stored_management_key().ok()?;
+    let files = management("auth-files", &key, None).ok()?;
+    let mut statuses = std::collections::BTreeMap::new();
+    for file in files.get("files")?.as_array()? {
+        let status = ProxyAccountStatus::from_file(file);
+        for key in ["id", "name"] {
+            if let Some(id) = file.get(key).and_then(Value::as_str) {
+                statuses.insert(id.to_string(), status.clone());
+            }
+        }
+    }
+    Some(statuses)
+}
+
 /// Whether a reset can also clear the proxy's cooldown: the key is stored, the proxy accepts it,
-/// and it lists every Codex account Dev Console reads. Answers the accounts' file names.
+/// and it lists every enabled Codex account Dev Console reads. Answers their file names. A
+/// disabled account is not required: the proxy may hide it while it is off, and it can still be
+/// re-enabled from its own auth file.
 pub fn check_proxy_management() -> Result<Vec<String>, String> {
-    let auths = read_codex_auths().map_err(|error| error.to_string())?;
+    let auths: Vec<CodexAuth> = read_codex_auths()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|auth| !auth.disabled)
+        .collect();
     let files = management("auth-files", &stored_management_key()?, None)?;
     let missing: Vec<&str> = auths
         .iter()
@@ -862,6 +1023,16 @@ pub fn cliproxy_usage(
 }
 
 fn fetch_account_limits(auth: &CodexAuth) -> AccountLimits {
+    if auth.disabled {
+        // A disabled account has no upstream limits to ask for; listing it with no error lets the
+        // view show its badge and offer to re-enable it.
+        return AccountLimits {
+            account: auth.to_account(),
+            limits: None,
+            limits_error: None,
+            proxy: None,
+        };
+    }
     let limits = fetch_limits(auth);
     let limits_error = limits
         .as_ref()
@@ -871,6 +1042,7 @@ fn fetch_account_limits(auth: &CodexAuth) -> AccountLimits {
         account: auth.to_account(),
         limits: limits.ok(),
         limits_error,
+        proxy: None,
     }
 }
 
@@ -885,6 +1057,9 @@ pub fn cliproxy_limits() -> CliproxyLimits {
             };
         }
     };
+    // One optional management read for every account's live status. No key, or a proxy that is
+    // not answering, leaves this empty and changes nothing else.
+    let statuses = proxy_statuses();
     let accounts = std::thread::scope(|scope| {
         let handles: Vec<_> = auths
             .iter()
@@ -893,13 +1068,28 @@ pub fn cliproxy_limits() -> CliproxyLimits {
         handles
             .into_iter()
             .zip(&auths)
-            .map(|(handle, auth)| match handle.join() {
-                Ok(entry) => entry,
-                Err(_) => AccountLimits {
-                    account: auth.to_account(),
-                    limits: None,
-                    limits_error: Some("Codex limits: account check failed unexpectedly".into()),
-                },
+            .map(|(handle, auth)| {
+                let mut entry = match handle.join() {
+                    Ok(entry) => entry,
+                    Err(_) => AccountLimits {
+                        account: auth.to_account(),
+                        limits: None,
+                        limits_error: Some(
+                            "Codex limits: account check failed unexpectedly".into(),
+                        ),
+                        proxy: None,
+                    },
+                };
+                if let Some(status) = statuses.as_ref().and_then(|map| map.get(&auth.id)) {
+                    // The proxy can also disable an account out of band.
+                    entry.account.disabled |= status.disabled;
+                    entry.proxy = Some(status.clone());
+                }
+                if entry.account.disabled {
+                    entry.limits = None;
+                    entry.limits_error = None;
+                }
+                entry
             })
             .collect()
     });
@@ -1035,18 +1225,25 @@ mod tests {
                         id: Some("codex-1.json".into()),
                         email: Some("first@example.com".into()),
                         plan: Some("plus".into()),
+                        disabled: false,
                     },
                     limits: None,
                     limits_error: Some("synthetic timeout".into()),
+                    proxy: None,
                 },
                 AccountLimits {
                     account: Account {
                         id: Some("codex-2.json".into()),
                         email: Some("second@example.com".into()),
                         plan: Some("pro".into()),
+                        disabled: true,
                     },
                     limits: None,
                     limits_error: None,
+                    proxy: Some(ProxyAccountStatus {
+                        disabled: true,
+                        ..Default::default()
+                    }),
                 },
             ],
             limits_error: None,
@@ -1060,6 +1257,8 @@ mod tests {
             usage.accounts[0].limits_error.as_deref(),
             Some("synthetic timeout")
         );
+        assert!(!usage.accounts[0].account.disabled);
+        assert!(usage.accounts[1].account.disabled);
         let kept = usage.limits_snapshot();
         assert_eq!(kept.accounts.len(), 2);
         assert_eq!(kept.accounts[1].account.plan.as_deref(), Some("pro"));
@@ -1067,10 +1266,14 @@ mod tests {
             kept.accounts[0].limits_error.as_deref(),
             Some("synthetic timeout")
         );
+        assert!(kept.accounts[1]
+            .proxy
+            .as_ref()
+            .is_some_and(|proxy| proxy.disabled));
     }
 
     #[test]
-    fn reads_all_enabled_codex_auth_files_sorted_by_email() {
+    fn reads_every_codex_auth_file_including_disabled_ones() {
         let dir = tempfile::tempdir().unwrap();
         // Second alphabetically by filename, first by email.
         std::fs::write(
@@ -1100,18 +1303,19 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        // Disabled account, empty token, non-codex provider and lock files are ignored.
+        // A disabled account is listed, so it can be re-enabled, even without a live token.
         std::fs::write(
             dir.path().join("codex-disabled.json"),
             json!({
                 "type": "codex",
                 "disabled": true,
-                "access_token": "synthetic-token-disabled",
+                "access_token": "",
                 "email": "disabled@example.com"
             })
             .to_string(),
         )
         .unwrap();
+        // An enabled account with no token has nothing to ask the backend with.
         std::fs::write(
             dir.path().join("codex-empty.json"),
             json!({
@@ -1137,12 +1341,156 @@ mod tests {
         std::fs::write(dir.path().join("codex-aaa-beta.json.lock"), "").unwrap();
 
         let auths = read_codex_auths_in(dir.path()).unwrap();
-        assert_eq!(auths.len(), 2);
+        assert_eq!(auths.len(), 3);
         assert_eq!(auths[0].id, "codex-zzz-alpha.json");
         assert_eq!(auths[0].email.as_deref(), Some("alpha@example.com"));
+        assert!(!auths[0].disabled);
         assert_eq!(auths[1].id, "codex-aaa-beta.json");
         assert_eq!(auths[1].email.as_deref(), Some("Beta@example.com"));
+        assert!(!auths[1].disabled);
+        assert_eq!(auths[2].id, "codex-disabled.json");
+        assert!(auths[2].disabled);
+        assert_eq!(
+            auths[2].to_account().email.as_deref(),
+            Some("disabled@example.com")
+        );
+        assert!(auths[2].to_account().disabled);
     }
+
+    #[test]
+    fn a_disabled_account_is_listed_without_asking_the_backend() {
+        let auth = CodexAuth {
+            id: "codex-disabled.json".into(),
+            access_token: String::new(),
+            account_id: None,
+            email: Some("disabled@example.com".into()),
+            plan: Some("plus".into()),
+            disabled: true,
+        };
+        let entry = fetch_account_limits(&auth);
+        // No limits and no error: disabled is a state, not a failure.
+        assert!(entry.limits.is_none());
+        assert!(entry.limits_error.is_none());
+        assert!(entry.account.disabled);
+    }
+
+    #[test]
+    fn proxy_status_reads_the_versions_of_the_management_payload() {
+        let disabled = ProxyAccountStatus::from_file(&json!({
+            "id": "codex-disabled.json",
+            "status": "disabled",
+            "status_message": "turned off here"
+        }));
+        assert!(disabled.disabled);
+        assert!(!disabled.unavailable);
+        assert_eq!(disabled.status_message.as_deref(), Some("turned off here"));
+
+        let quota = ProxyAccountStatus::from_file(&json!({
+            "id": "codex-quota.json",
+            "status": "quota_exceeded",
+            "next_retry_after": 1794500000
+        }));
+        assert!(!quota.disabled);
+        assert!(quota.quota_exceeded);
+        assert!(quota.unavailable, "an exhausted quota is routing around it");
+        assert_eq!(
+            quota.next_retry_after.as_deref(),
+            Some("2026-11-12T16:13:20Z")
+        );
+
+        let cooling = ProxyAccountStatus::from_file(&json!({
+            "name": "codex-cooling.json",
+            "unavailable": true,
+            "message": "rate limited",
+            "next_retry_after": "2026-12-01T09:00:00Z"
+        }));
+        assert!(cooling.unavailable);
+        assert_eq!(cooling.status_message.as_deref(), Some("rate limited"));
+        assert_eq!(
+            cooling.next_retry_after.as_deref(),
+            Some("2026-12-01T09:00:00Z")
+        );
+
+        let active = ProxyAccountStatus::from_file(&json!({"id": "codex-active.json"}));
+        assert_eq!(active, ProxyAccountStatus::default());
+        assert!(ProxyAccountStatus::from_file(&json!({"status": "rate_limited"})).unavailable);
+        assert!(ProxyAccountStatus::from_file(&json!({"state": "cooldown"})).unavailable);
+    }
+
+    #[test]
+    fn disabling_an_account_rewrites_only_the_flag_and_keeps_the_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codex-synthetic.json");
+        let original = json!({
+            "type": "codex",
+            "disabled": false,
+            "access_token": "synthetic-token",
+            "account_id": "acct-synthetic",
+            "email": "synthetic@example.com",
+            "plan_type": "plus",
+            "extra": {"nested": [1, 2, 3]}
+        });
+        std::fs::write(&path, original.to_string()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        set_account_disabled_in(dir.path(), "codex-synthetic.json", true).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&after).unwrap();
+        assert_eq!(parsed.get("disabled").and_then(Value::as_bool), Some(true));
+        // Every other field is untouched.
+        for key in [
+            "type",
+            "access_token",
+            "account_id",
+            "email",
+            "plan_type",
+            "extra",
+        ] {
+            assert_eq!(parsed.get(key), original.get(key), "{key} changed");
+        }
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the auth file is rewritten private"
+        );
+
+        set_account_disabled_in(dir.path(), "codex-synthetic.json", false).unwrap();
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after.get("disabled").and_then(Value::as_bool), Some(false));
+        assert_eq!(after.get("access_token"), original.get("access_token"));
+    }
+
+    #[test]
+    fn an_account_id_must_be_one_auth_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for id in [
+            "",
+            ".",
+            "..",
+            "../escape.json",
+            "sub/escape.json",
+            "bad\\name.json",
+        ] {
+            assert!(
+                set_account_disabled_in(dir.path(), id, true).is_err(),
+                "{id:?} should be refused"
+            );
+        }
+        // A plain but missing file is an honest read error, not a path escape.
+        assert!(set_account_disabled_in(dir.path(), "codex-missing.json", true).is_err());
+    }
+
+    #[test]
+    fn a_disabled_flag_survives_an_invalid_json_file_and_leaves_it_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codex-broken.json");
+        std::fs::write(&path, "not json").unwrap();
+        assert!(set_account_disabled_in(dir.path(), "codex-broken.json", true).is_err());
+        // A failed rewrite must not truncate or replace the original.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+    }
+
     #[test]
     fn maps_windows_without_inventing_reset_times() {
         let windows = codex_windows(

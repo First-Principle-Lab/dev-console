@@ -11,7 +11,7 @@ use dev_console_core::validation::is_openable_url;
 use rune::{col, el, icon, row, text, Cursor, Cx, Drag, El, Key, Phase, ScrollSpec, Transition};
 use rune_kit::{Kit, Menu, MenuItem, Placement, TextInput};
 
-use super::{dialogs, editor, environment, history, import, settings, Library};
+use super::{dialogs, editor, environment, history, import, mcp, settings, Library};
 use crate::icons;
 use crate::theme::{size, text as ts, Look};
 use crate::widgets::{self, Tone, Variant};
@@ -96,6 +96,10 @@ pub fn library_view(state: &Library, cx: &mut Cx<Library>) -> El {
             .environment
             .as_ref()
             .map(|panel| environment::view(state, panel, &look)),
+        state
+            .mcp
+            .as_ref()
+            .map(|panel| mcp::view(state, panel, &look, &kit)),
         state
             .settings
             .as_ref()

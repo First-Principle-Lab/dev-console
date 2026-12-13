@@ -68,6 +68,7 @@ pub mod history;
 pub mod import;
 pub mod keybindings;
 pub mod keyring;
+pub mod mcp;
 pub mod models;
 pub mod paths;
 pub mod ports;

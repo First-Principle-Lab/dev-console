@@ -12,6 +12,7 @@ mod editor;
 mod environment;
 mod history;
 mod import;
+pub mod mcp;
 pub mod ports;
 pub mod settings;
 pub mod usage;
@@ -35,6 +36,7 @@ use rune::{Chord, KeyEvent, TextEdit, Tx};
 pub use editor::Editor;
 pub use environment::Environment;
 pub use import::ProjectImport;
+pub use mcp::McpPanel;
 pub use settings::SettingsPanel;
 pub use view::library_view;
 
@@ -263,6 +265,10 @@ pub struct Library {
     pub settings: Option<SettingsPanel>,
     pub import: Option<ProjectImport>,
     pub environment: Option<Environment>,
+    pub mcp: Option<McpPanel>,
+    /// Where the MCP definitions live. Tests pin a temporary file; production uses the data
+    /// directory's `mcp-servers.json`.
+    pub mcp_store_path: Option<std::path::PathBuf>,
     /// Bound to a field whose owner is gone, so a late keystroke has somewhere harmless to land.
     scratch: TextEdit,
     list_serial: u64,
@@ -326,6 +332,8 @@ impl Library {
             settings: None,
             import: None,
             environment: None,
+            mcp: None,
+            mcp_store_path: None,
             scratch: TextEdit::new(String::new()),
             list_serial: 0,
             details_serial: 0,
@@ -1447,6 +1455,7 @@ impl Library {
             || self.pending_close
             || self.import.is_some()
             || self.environment.is_some()
+            || self.mcp.is_some()
             || self.settings.is_some()
             || self.ports.pending_stop.is_some()
     }

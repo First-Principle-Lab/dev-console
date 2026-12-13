@@ -14,14 +14,17 @@ use rune::{col, el, row, text, El, ScrollSpec};
 use std::collections::{BTreeMap, BTreeSet};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
-/// Where the dashboard's reads, and its one account action, come from: local history first, then
-/// the online account limits and the reset-credit redemption. Tests replace these so a refresh
-/// never reads the owner's transcripts or makes a network request.
+/// Where the dashboard's reads, and its account actions, come from: local history first, then the
+/// online account limits, the reset-credit redemption, enabling/disabling an account and clearing
+/// its proxy cooldown. Tests replace these so a refresh never reads the owner's transcripts, makes
+/// a network request or writes an auth file.
 #[derive(Clone, Copy, Debug)]
 pub struct Sources {
     pub local: fn(Option<String>, Option<String>) -> AppResult<CliproxyUsageResponse>,
     pub limits: fn() -> CliproxyLimits,
     pub redeem: fn(&str, &str) -> AppResult<ResetCreditResult>,
+    pub set_disabled: fn(&str, bool) -> AppResult<()>,
+    pub clear_cooldown: fn(&str) -> AppResult<()>,
 }
 
 impl Default for Sources {
@@ -30,6 +33,8 @@ impl Default for Sources {
             local: dev_console_core::cliproxy::cliproxy_local_usage,
             limits: dev_console_core::cliproxy::cliproxy_limits,
             redeem: dev_console_core::cliproxy::redeem_reset_credit,
+            set_disabled: dev_console_core::cliproxy::set_account_disabled,
+            clear_cooldown: dev_console_core::cliproxy::clear_account_cooldown,
         }
     }
 }
@@ -60,6 +65,10 @@ pub struct Usage {
     pub pending_reset: Option<PendingReset>,
     /// What the last reset did, or why it failed, paired with the account id it targeted.
     pub reset_message: Option<(String, String)>,
+    /// The account whose enable/disable or cooldown action is running.
+    pub action_busy: Option<String>,
+    /// What the last account action did, or why it failed, paired with the account id.
+    pub action_message: Option<(String, String)>,
     /// The chart period under the pointer, and the plot width that maps the pointer onto it.
     pub hover: Option<usize>,
     plot_w: f32,
@@ -221,8 +230,92 @@ impl Library {
             },
         );
     }
+    /// Turns one account off or on in the proxy. The limits are re-read afterwards, so a disabled
+    /// account shows its badge without its previous numbers and an enabled one fills back in.
+    pub fn set_account_enabled(&mut self, account_index: usize, disabled: bool) {
+        if self.usage.action_busy.is_some() {
+            return;
+        }
+        let Some(account_id) = self
+            .usage
+            .data
+            .as_ref()
+            .and_then(|data| data.accounts.get(account_index))
+            .and_then(account_key)
+        else {
+            return;
+        };
+        let sources = self.usage_sources;
+        self.usage.action_busy = Some(account_id.clone());
+        self.usage.action_message = None;
+        let target = account_id.clone();
+        self.exec().clone().run(
+            self,
+            move || (sources.set_disabled)(&account_id, disabled),
+            move |state, result| {
+                state.usage.action_busy = None;
+                let message = match result {
+                    Ok(()) if disabled => {
+                        "Disabled in the proxy. Its limits are paused until it is enabled again."
+                            .to_string()
+                    }
+                    Ok(()) => "Enabled. Its limits will be read again.".to_string(),
+                    Err(error) => format!(
+                        "Could not {} the account: {error}",
+                        if disabled { "disable" } else { "enable" }
+                    ),
+                };
+                state.usage.action_message = Some((target, message));
+                state.refresh_limits();
+            },
+        );
+    }
+
+    /// Asks the proxy to drop an account's cooldown, then re-reads the limits so the badge and
+    /// the routing state agree.
+    pub fn clear_proxy_cooldown(&mut self, account_index: usize) {
+        if self.usage.action_busy.is_some() {
+            return;
+        }
+        let Some(account_id) = self
+            .usage
+            .data
+            .as_ref()
+            .and_then(|data| data.accounts.get(account_index))
+            .and_then(account_key)
+        else {
+            return;
+        };
+        let sources = self.usage_sources;
+        self.usage.action_busy = Some(account_id.clone());
+        self.usage.action_message = None;
+        let target = account_id.clone();
+        self.exec().clone().run(
+            self,
+            move || (sources.clear_cooldown)(&account_id),
+            move |state, result| {
+                state.usage.action_busy = None;
+                let message = match result {
+                    Ok(()) => {
+                        "Cooldown cleared. The proxy will route to this account again.".to_string()
+                    }
+                    Err(error) => format!("Could not clear the cooldown: {error}"),
+                };
+                state.usage.action_message = Some((target, message));
+                state.refresh_limits();
+            },
+        );
+    }
 }
 
+/// The id the proxy and the auth file use for an account, falling back to its email.
+fn account_key(entry: &AccountLimits) -> Option<String> {
+    entry
+        .account
+        .id
+        .clone()
+        .or_else(|| entry.account.email.clone())
+}
 /// T3 Code's sentence for each outcome.
 fn reset_sentence(outcome: ResetCreditOutcome) -> &'static str {
     match outcome {
@@ -648,6 +741,13 @@ fn account_limits_section(
         .child(heading("Codex", look))
         .child(caption(plan.unwrap_or_default(), look))
         .child(el().grow(1.0));
+    // The live state the proxy reports, at a glance.
+    let (status, ink, fill) = account_status(entry, look);
+    title = title.child(
+        widgets::badge(look, status, ink, fill)
+            .key(format!("usage-status-{account_index}"))
+            .label(format!("Status: {status}")),
+    );
     let account_label = entry
         .account
         .email
@@ -664,6 +764,33 @@ fn account_limits_section(
         );
     }
     section = section.child(title);
+    section = section.child(account_controls(entry, account_index, u, look));
+    if let Some(proxy) = &entry.proxy {
+        if let Some(note) = proxy_note(entry, proxy, now) {
+            section = section.child(
+                caption(note, look)
+                    .key(format!("usage-proxy-note-{account_index}"))
+                    .wrap()
+                    .w_full(),
+            );
+        }
+    }
+    if let Some((target, message)) = &u.action_message {
+        if account_key(entry).as_deref() == Some(target.as_str()) {
+            section = section.child(
+                caption(message.clone(), look)
+                    .key(format!("usage-action-message-{account_index}"))
+                    .wrap()
+                    .w_full(),
+            );
+        }
+    }
+    if entry.account.disabled {
+        return section.child(label(
+            "Disabled in the proxy. Enable it here to read its limits again.",
+            look,
+        ));
+    }
     if let Some(error) = &entry.limits_error {
         return section.child(label(error, look).wrap().w_full());
     }
@@ -806,6 +933,109 @@ fn account_limits_section(
         ),
         look,
     ))
+}
+
+/// The badge for an account's live state.
+fn account_status(entry: &AccountLimits, look: &Look) -> (&'static str, rune::Color, rune::Color) {
+    if entry.account.disabled {
+        ("Disabled", look.warn, look.warn_soft)
+    } else if entry
+        .proxy
+        .as_ref()
+        .is_some_and(|proxy| proxy.unavailable || proxy.quota_exceeded)
+    {
+        ("Cooldown", look.warn, look.warn_soft)
+    } else if entry.limits_error.is_some() {
+        ("Error", look.danger, look.danger_soft)
+    } else {
+        ("Active", look.ok, look.ok_soft)
+    }
+}
+
+/// One sentence for the proxy's note about an account, when it has one worth showing.
+fn proxy_note(
+    entry: &AccountLimits,
+    proxy: &dev_console_core::cliproxy::ProxyAccountStatus,
+    now: OffsetDateTime,
+) -> Option<String> {
+    if entry.account.disabled {
+        return None;
+    }
+    let reason = proxy
+        .status_message
+        .clone()
+        .unwrap_or_else(|| {
+            if proxy.quota_exceeded {
+                "its quota is used up".to_string()
+            } else {
+                "it is in a cooldown".to_string()
+            }
+        })
+        .trim_end_matches('.')
+        .to_string();
+    let retry = proxy
+        .next_retry_after
+        .as_deref()
+        .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
+        .map(|at| (at - now).whole_minutes().max(0))
+        .map(|minutes| format!(" It tries again in {}.", span(minutes)));
+    if proxy.unavailable || proxy.quota_exceeded {
+        Some(format!(
+            "CLIProxyAPI is routing around this account: {reason}.{}",
+            retry.unwrap_or_default()
+        ))
+    } else if proxy.status_message.is_some() {
+        Some(format!("CLIProxyAPI: {reason}."))
+    } else {
+        None
+    }
+}
+
+/// Enable/Disable, and Clear cooldown when the proxy says the account is cooling down.
+fn account_controls(entry: &AccountLimits, account_index: usize, u: &Usage, look: &Look) -> El {
+    let mut controls = row()
+        .key(format!("usage-account-actions-{account_index}"))
+        .w_full()
+        .gap(8.0)
+        .center_y();
+    let Some(key) = account_key(entry) else {
+        return controls;
+    };
+    let busy = u.action_busy.as_deref() == Some(key.as_str()) || u.limits_busy;
+    let disabled = entry.account.disabled;
+    let toggle = widgets::button_sm(
+        look,
+        format!("usage-toggle-disabled-{account_index}"),
+        if disabled { "Enable" } else { "Disable" },
+        None,
+        widgets::Variant::Default,
+    );
+    controls = controls.child(if busy {
+        widgets::disabled(toggle)
+    } else {
+        toggle.on_press(move |state: &mut Library| {
+            state.set_account_enabled(account_index, !disabled)
+        })
+    });
+    let cooling = entry
+        .proxy
+        .as_ref()
+        .is_some_and(|proxy| !proxy.disabled && (proxy.unavailable || proxy.quota_exceeded));
+    if cooling {
+        let clear = widgets::button_sm(
+            look,
+            format!("usage-clear-cooldown-{account_index}"),
+            "Clear cooldown",
+            None,
+            widgets::Variant::Default,
+        );
+        controls = controls.child(if busy {
+            widgets::disabled(clear)
+        } else {
+            clear.on_press(move |state: &mut Library| state.clear_proxy_cooldown(account_index))
+        });
+    }
+    controls
 }
 
 fn limits(data: &CliproxyUsageResponse, u: &Usage, look: &Look) -> El {

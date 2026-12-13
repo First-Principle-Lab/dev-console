@@ -429,6 +429,7 @@ pub fn usage_fixture() -> dev_console_core::cliproxy::CliproxyUsageResponse {
                     id: Some("codex-synthetic-1.json".into()),
                     email: Some("synthetic@example.com".into()),
                     plan: Some("plus".into()),
+                    disabled: false,
                 },
                 limits_error: None,
                 limits: Some(LimitLimits {
@@ -456,12 +457,14 @@ pub fn usage_fixture() -> dev_console_core::cliproxy::CliproxyUsageResponse {
                         },
                     ],
                 }),
+                proxy: None,
             },
             AccountLimits {
                 account: Account {
                     id: Some("codex-synthetic-2.json".into()),
                     email: Some("second@example.com".into()),
                     plan: Some("plus".into()),
+                    disabled: false,
                 },
                 limits_error: None,
                 limits: Some(LimitLimits {
@@ -489,6 +492,7 @@ pub fn usage_fixture() -> dev_console_core::cliproxy::CliproxyUsageResponse {
                         },
                     ],
                 }),
+                proxy: None,
             },
         ],
         limits_error: None,

@@ -55,6 +55,48 @@ pub fn set_file_private(path: &std::path::Path) -> AppResult<()> {
     Ok(())
 }
 
+/// Replaces `path` with `bytes` atomically and privately: the new content is written to a
+/// temporary file beside the target with mode 0600, flushed to disk, then renamed over it.
+///
+/// Unlike [`crate::settings::atomic_write`] this never changes the permissions of the target's
+/// parent directory, because the target may be a file the user's other tools own (a proxy auth
+/// file in `~/.cli-proxy-api`, `~/.claude.json`, `~/.codex/config.toml`). A failure leaves the
+/// original file, and any temporary file is removed.
+pub fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> AppResult<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| AppError::Validation("missing parent directory".into()))?;
+    std::fs::create_dir_all(parent).map_err(|e| AppError::Other(e.to_string()))?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        file.write_all(bytes)
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        file.flush().map_err(|e| AppError::Other(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| AppError::Other(e.to_string()))?;
+        set_file_private(&tmp)?;
+        std::fs::rename(&tmp, path).map_err(|e| AppError::Other(e.to_string()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 pub fn database_path() -> AppResult<PathBuf> {
     Ok(ensure_dir(&data_dir()?)?.join("commands.sqlite3"))
 }

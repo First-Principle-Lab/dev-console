@@ -300,6 +300,8 @@ impl Library {
         if self.settings.is_some() {
             return;
         }
+        // One sheet at a time: the MCP panel is a sheet of its own.
+        self.mcp = None;
         self.settings_serial += 1;
         let serial = self.settings_serial;
         let sensitive_serial = self.sensitive_serial;
@@ -1259,6 +1261,26 @@ pub fn view(state: &Library, panel: &SettingsPanel, look: &Look, kit: &Kit) -> E
             exclusion = exclusion.child(detail(look, &consequence));
         }
         group = group.child(exclusion);
+        group = group.child(setting_row(
+            look,
+            "MCP servers",
+            widgets::button(
+                look,
+                "settings-mcp",
+                "Manage MCP servers",
+                Some(&icons::COLLECTION),
+                Variant::Default,
+            )
+            .label("MCP servers")
+            .on_press(|state: &mut Library| {
+                state.close_settings();
+                state.open_mcp();
+            }),
+        ));
+        group = group.child(detail(
+            look,
+            "Keep one list of MCP servers and sync the enabled ones into Claude Code, OpenCode and Codex. Vault secrets are written at sync time; previews always mask them.",
+        ));
         general.push(group);
         general.push(
             section(look, "finder-settings", "Finder")
