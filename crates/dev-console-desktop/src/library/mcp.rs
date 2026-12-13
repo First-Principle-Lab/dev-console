@@ -316,8 +316,10 @@ impl Library {
                             panel.draft = None;
                         }
                         panel.previews = None;
-                        panel.notice =
-                            Some("Deleted. The next sync removes it from the tools.".into());
+                        panel.notice = Some(
+                            "Deleted from Dev Console. Existing tool entries were left in place."
+                                .into(),
+                        );
                     }
                     Err(error) => panel.error = Some(message(&error)),
                 }
@@ -748,7 +750,7 @@ pub fn view(_state: &Library, panel: &McpPanel, look: &Look, kit: &Kit) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], look.line_hair)
         .child(widgets::section_label(look, "Sync into agent tools"))
         .child(
-            text("Enabled servers are merged in; each tool's other servers and keys stay as they are, and an existing file is copied to .bak first.")
+            text("Sync updates enabled servers and removes disabled ones by name. Existing configs are backed up to .bak.")
                 .font(ts::SM)
                 .color(look.muted)
                 .wrap()
@@ -804,7 +806,7 @@ pub fn view(_state: &Library, panel: &McpPanel, look: &Look, kit: &Kit) -> El {
                     },
                 ));
             section = section.child(
-                text("Every value shown as •••••• is read from the vault only when applied.")
+                text("Environment values are masked. Bound servers launch through Dev Console and need an unlocked vault at startup.")
                     .font(ts::XS)
                     .color(look.dim)
                     .wrap()

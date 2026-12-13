@@ -138,6 +138,7 @@ fn a_required_parameter_blocks_the_run_until_it_has_a_value() {
     let mut library = selected_command(&profile, "greet", "printf '%s' '{{name}}'");
     assert!(library.press("run"));
     assert_eq!(param_value(&library, 0), "");
+    assert_eq!(library.text_of("run-label-0").as_deref(), Some("name"));
     assert!(library.has("run-template-error"));
     assert!(library.shows("Enter a value for “name”."));
     assert!(library.press("confirm-run"));
@@ -276,7 +277,7 @@ fn the_detail_view_hints_at_parameters_and_secret_references() {
     assert!(library.has("template-hint"));
     assert!(library.shows("1 parameter"));
     assert!(library.shows("1 vault secret"));
-    assert!(library.shows("Filled in when you run this command; secret values are never shown."));
+    assert!(library.shows("Run fills in the placeholders. Copy keeps them unchanged."));
     assert!(!library.leaks(SYNTHETIC_SECRET));
 }
 
@@ -315,4 +316,15 @@ fn a_parameter_only_command_shows_no_secret_rows_or_vault_wording() {
         details.command.as_deref(),
         Some("printf '%s' '{{env:staging|production}}'")
     );
+}
+
+#[test]
+fn a_secret_cannot_be_sent_to_an_unredacted_terminal() {
+    let profile = Profile::new("tpl-secret-terminal");
+    profile.secret("token", "synthetic-value");
+    let mut library = selected_command(&profile, "terminal", "sudo echo {{secret:token}}");
+    assert!(library.press("run"));
+    assert!(library.shows("Cannot redact vault secrets"));
+    assert!(library.press("confirm-run"));
+    assert!(library.state().pending_run.is_some());
 }

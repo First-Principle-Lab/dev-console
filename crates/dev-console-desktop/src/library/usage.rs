@@ -256,8 +256,8 @@ impl Library {
                 state.usage.action_busy = None;
                 let message = match result {
                     Ok(()) if disabled => {
-                        "Disabled in the proxy. Its limits are paused until it is enabled again."
-                            .to_string()
+                        state.refresh_limits();
+                        return;
                     }
                     Ok(()) => "Enabled. Its limits will be read again.".to_string(),
                     Err(error) => format!(
@@ -998,10 +998,10 @@ fn account_controls(entry: &AccountLimits, account_index: usize, u: &Usage, look
         .w_full()
         .gap(8.0)
         .center_y();
-    let Some(key) = account_key(entry) else {
+    let Some(_) = account_key(entry) else {
         return controls;
     };
-    let busy = u.action_busy.as_deref() == Some(key.as_str()) || u.limits_busy;
+    let busy = u.action_busy.is_some() || u.limits_busy;
     let disabled = entry.account.disabled;
     let toggle = widgets::button_sm(
         look,
@@ -1021,7 +1021,7 @@ fn account_controls(entry: &AccountLimits, account_index: usize, u: &Usage, look
         .proxy
         .as_ref()
         .is_some_and(|proxy| !proxy.disabled && (proxy.unavailable || proxy.quota_exceeded));
-    if cooling {
+    if cooling && !disabled {
         let clear = widgets::button_sm(
             look,
             format!("usage-clear-cooldown-{account_index}"),

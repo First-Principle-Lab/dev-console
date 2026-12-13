@@ -894,9 +894,9 @@ mod tests {
             .split_once("[dependencies]")
             .expect("dependencies section")
             .1
-            .split_once("[dev-dependencies]")
-            .expect("dev-dependencies section")
-            .0;
+            .split("[dev-dependencies]")
+            .next()
+            .unwrap_or_default();
         assert!(
             !dependencies.contains(&runtime) && !dependencies.contains("webview"),
             "the domain crate must not depend on a desktop runtime"

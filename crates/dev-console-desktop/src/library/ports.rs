@@ -24,15 +24,15 @@ use rune_kit::{Kit, TextInput};
 pub struct Sources {
     /// The saved commands' working directories, then every listening port.
     pub list: fn(&[String]) -> AppResult<Vec<ListeningPort>>,
-    /// SIGTERM (or SIGKILL when forced) for one PID. The view only ever asks for SIGTERM.
-    pub stop: fn(u32, bool) -> AppResult<()>,
+    /// SIGTERM for the confirmed listener, after verifying ownership.
+    pub stop: fn(&ListeningPort) -> AppResult<()>,
 }
 
 impl Default for Sources {
     fn default() -> Self {
         Self {
             list: ports::listening_ports,
-            stop: ports::kill_process,
+            stop: ports::stop_listener,
         }
     }
 }
@@ -44,6 +44,7 @@ pub struct PendingStop {
     pub port: u16,
     pub pid: u32,
     pub process: String,
+    listener: ListeningPort,
 }
 
 #[derive(Default)]
@@ -57,6 +58,7 @@ pub struct Ports {
     pub status: Option<String>,
     pub pending_stop: Option<PendingStop>,
     serial: u64,
+    pub(super) scanned: Option<std::time::Instant>,
 }
 
 impl Library {
@@ -76,9 +78,18 @@ impl Library {
         self.refresh_ports();
     }
 
+    /// Finder's Details shortcut on a listener.
+    pub fn show_port(&mut self, number: u16) {
+        self.open_ports();
+        if self.ports.open {
+            self.ports.query.replace_text(format!(":{number}"));
+        }
+    }
+
     /// Re-reads `/proc` and re-attributes each port to a saved project.
     pub fn refresh_ports(&mut self) {
         let sources = self.ports_sources;
+        self.ports.scanned = Some(std::time::Instant::now());
         self.ports.serial += 1;
         let serial = self.ports.serial;
         self.ports.busy = true;
@@ -150,6 +161,7 @@ impl Library {
             return;
         };
         self.ports.pending_stop = Some(PendingStop {
+            listener: port.clone(),
             port: port.port,
             pid,
             process: port
@@ -176,10 +188,10 @@ impl Library {
             return;
         };
         let sources = self.ports_sources;
-        let pid = target.pid;
+
         self.exec().clone().run(
             self,
-            move || (sources.stop)(pid, false),
+            move || (sources.stop)(&target.listener),
             move |state, outcome| match outcome {
                 Ok(()) => {
                     state.ports.status = Some(format!(
@@ -348,9 +360,18 @@ pub fn view(state: &Library, look: &Look, kit: &Kit) -> El {
         }
     } else {
         let mut table = col().key("ports-table").w_full().gap(0.0);
-        table = table.child(columns(look));
+        let width = state.window_width
+            - if state.narrow {
+                0.0
+            } else {
+                state.sidebar_width()
+            };
+        let compact = width < 800.0;
+        if !compact {
+            table = table.child(columns(look));
+        }
         for (index, port) in displayed.iter().enumerate() {
-            table = table.child(port_row(look, port, index));
+            table = table.child(port_row(look, port, index, compact));
         }
         body.child(table)
     };
@@ -410,7 +431,7 @@ fn cell(content: El, width: f32) -> El {
     row().w(width).child(content)
 }
 
-fn port_row(look: &Look, port: &ListeningPort, index: usize) -> El {
+fn port_row(look: &Look, port: &ListeningPort, index: usize, compact: bool) -> El {
     let process = port
         .process_name
         .clone()
@@ -459,7 +480,7 @@ fn port_row(look: &Look, port: &ListeningPort, index: usize) -> El {
         &icons::TRASH,
         look.danger,
     );
-    let stop = if port.pid.is_some() && port.pid != Some(std::process::id()) {
+    let stop = if port.pid.is_some_and(|pid| pid > 1) && port.pid != Some(std::process::id()) {
         stop.on_press(move |state: &mut Library| state.request_stop_port(index))
     } else {
         widgets::disabled(stop)
@@ -493,7 +514,7 @@ fn port_row(look: &Look, port: &ListeningPort, index: usize) -> El {
         .truncate(),
     );
 
-    row()
+    let line = row()
         .key(format!("port-row-{index}"))
         .role("group")
         .label(format!("Port {} {process}", port.port))
@@ -504,45 +525,91 @@ fn port_row(look: &Look, port: &ListeningPort, index: usize) -> El {
         .gap(size::SP2)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], look.line_hair)
-        .hover(look.fg.alpha(0.04))
-        .child(cell(
-            text(port.port.to_string())
-                .key(format!("port-number-{index}"))
-                .font(ts::MONO)
-                .color(look.fg),
-            W_PORT,
-        ))
-        .child(cell(
-            text(port.address.clone())
-                .key(format!("port-address-{index}"))
-                .font(ts::MONO_SM)
-                .color(look.muted)
-                .truncate(),
-            W_ADDRESS,
-        ))
-        .child(cell(
-            text(process)
-                .key(format!("port-process-{index}"))
-                .font(ts::BODY)
-                .color(look.fg)
-                .truncate(),
-            W_PROCESS,
-        ))
-        .child(cell(
-            text(pid)
-                .key(format!("port-pid-{index}"))
-                .font(ts::MONO_SM)
-                .color(look.muted),
-            W_PID,
-        ))
-        .child(project_cell)
-        .child(
-            row()
-                .w(W_ACTIONS)
-                .gap(2.0)
-                .center_y()
-                .child(open)
-                .child(copy)
-                .child(stop),
-        )
+        .hover(look.fg.alpha(0.04));
+    let actions = row()
+        .w(W_ACTIONS)
+        .gap(2.0)
+        .center_y()
+        .child(open)
+        .child(copy)
+        .child(stop);
+    if compact {
+        let summary = row()
+            .w_full()
+            .gap(size::SP2)
+            .center_y()
+            .child(
+                text(port.port.to_string())
+                    .key(format!("port-number-{index}"))
+                    .font(ts::MONO)
+                    .color(look.fg),
+            )
+            .child(
+                text(process)
+                    .key(format!("port-process-{index}"))
+                    .font(ts::BODY)
+                    .color(look.fg)
+                    .truncate(),
+            )
+            .child(
+                text(pid)
+                    .key(format!("port-pid-{index}"))
+                    .font(ts::MONO_SM)
+                    .color(look.muted),
+            );
+        let details = row()
+            .w_full()
+            .gap(size::SP2)
+            .center_y()
+            .child(
+                text(port.address.clone())
+                    .key(format!("port-address-{index}"))
+                    .font(ts::MONO_SM)
+                    .color(look.muted)
+                    .truncate(),
+            )
+            .child(project_cell);
+        return line
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .child(summary)
+                    .child(details),
+            )
+            .child(actions);
+    }
+    line.child(cell(
+        text(port.port.to_string())
+            .key(format!("port-number-{index}"))
+            .font(ts::MONO)
+            .color(look.fg),
+        W_PORT,
+    ))
+    .child(cell(
+        text(port.address.clone())
+            .key(format!("port-address-{index}"))
+            .font(ts::MONO_SM)
+            .color(look.muted)
+            .truncate(),
+        W_ADDRESS,
+    ))
+    .child(cell(
+        text(process)
+            .key(format!("port-process-{index}"))
+            .font(ts::BODY)
+            .color(look.fg)
+            .truncate(),
+        W_PROCESS,
+    ))
+    .child(cell(
+        text(pid)
+            .key(format!("port-pid-{index}"))
+            .font(ts::MONO_SM)
+            .color(look.muted),
+        W_PID,
+    ))
+    .child(project_cell)
+    .child(actions)
 }

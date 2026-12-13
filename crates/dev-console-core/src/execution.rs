@@ -119,19 +119,28 @@ fn collect_output(
 }
 
 pub fn execute_inline(record: &EntryRecord, shell: &str) -> AppResult<RunResult> {
-    execute_inline_with_timeout(record, shell, RUN_TIMEOUT)
+    execute_inline_with_timeout(record, shell, RUN_TIMEOUT, &[])
+}
+
+pub(crate) fn execute_bound(
+    record: &EntryRecord,
+    bindings: &[(String, String)],
+) -> AppResult<RunResult> {
+    execute_inline_with_timeout(record, "/bin/sh", RUN_TIMEOUT, bindings)
 }
 
 fn execute_inline_with_timeout(
     record: &EntryRecord,
     shell: &str,
     timeout: Duration,
+    bindings: &[(String, String)],
 ) -> AppResult<RunResult> {
     if record.kind != crate::models::Kind::Command || record.command.trim().is_empty() {
         return Err(AppError::Validation("command text is empty".into()));
     }
     let mut command = Command::new(shell);
     command
+        .envs(bindings.iter().map(|(k, v)| (k, v)))
         .arg("-c")
         .arg(&record.command)
         .stdin(Stdio::null())
@@ -265,10 +274,21 @@ pub fn build_argv(
 }
 
 pub fn execute(terminal: &[String], record: &EntryRecord, shell: &str) -> AppResult<()> {
+    execute_terminal_bound(terminal, record, shell, &[])
+}
+
+pub(crate) fn execute_terminal_bound(
+    terminal: &[String],
+    record: &EntryRecord,
+    shell: &str,
+    bindings: &[(String, String)],
+) -> AppResult<()> {
     let argv = build_argv(terminal, record, shell)?;
     let (program, args) = argv.split_first().expect("argv is non-empty");
     let mut command = Command::new(program);
-    command.args(args);
+    command
+        .args(args)
+        .envs(bindings.iter().map(|(k, v)| (k, v)));
     if let Some(dir) = working_directory(record)? {
         command.current_dir(dir);
     }
@@ -413,6 +433,7 @@ mod tests {
             &record("sleep 2", ""),
             "/bin/sh",
             Duration::from_millis(100),
+            &[],
         )
         .expect("timeout");
         assert!(result.timed_out);

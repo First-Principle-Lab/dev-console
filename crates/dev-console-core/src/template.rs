@@ -100,7 +100,7 @@ impl Template {
                     }
                     _ => {
                         text.push(ch);
-                        rest = chars.as_str();
+                        rest = &rest[1..];
                     }
                 }
                 continue;
@@ -175,18 +175,35 @@ impl Template {
     ) -> Result<Rendered, TemplateError> {
         let mut command = String::new();
         let mut secrets: Vec<String> = Vec::new();
+        let mut bindings = Vec::new();
+        let mut quote = None;
         for part in &self.parts {
-            match part {
-                Part::Text(text) => command.push_str(text),
-                Part::Parameter(parameter) => {
-                    command.push_str(&parameter.value(values.get(&parameter.name))?);
+            let value = match part {
+                Part::Text(text) => {
+                    command.push_str(text);
+                    // Keep the expansion in double quotes even in templates such as
+                    // 'Bearer {{secret:token}}'. Never splice a value into shell source.
+                    let mut chars = text.chars();
+                    while let Some(ch) = chars.next() {
+                        match (quote, ch) {
+                            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+                            (Some('\''), _) => {}
+                            (_, '\\') => {
+                                chars.next();
+                            }
+                            (None, '\'' | '"') => quote = Some(ch),
+                            _ => {}
+                        }
+                    }
+                    continue;
                 }
+                Part::Parameter(parameter) => parameter.value(values.get(&parameter.name))?,
                 Part::Secret(secret) => match lookup(&secret.name) {
                     SecretLookup::Found(value) => {
                         if !value.is_empty() {
                             secrets.push(value.clone());
                         }
-                        command.push_str(&value);
+                        value
                     }
                     SecretLookup::Locked => {
                         return Err(TemplateError::VaultLocked {
@@ -204,9 +221,23 @@ impl Template {
                         })
                     }
                 },
-            }
+            };
+            let key = format!("DEV_CONSOLE_ARG_{}", bindings.len());
+            let delimiter = match quote {
+                Some('"') => "",
+                Some('\'') => "'\"",
+                _ => "\"",
+            };
+            command.push_str(delimiter);
+            command.push_str(&format!("${{{key}}}"));
+            command.extend(delimiter.chars().rev());
+            bindings.push((key, value));
         }
-        Ok(Rendered { command, secrets })
+        Ok(Rendered {
+            command,
+            secrets,
+            bindings,
+        })
     }
 }
 
@@ -287,6 +318,7 @@ pub enum SecretLookup {
 pub struct Rendered {
     command: String,
     secrets: Vec<String>,
+    pub(crate) bindings: Vec<(String, String)>,
 }
 
 impl Rendered {
@@ -449,12 +481,14 @@ mod tests {
                 SecretLookup::Missing
             })
             .expect("render");
-        assert_eq!(rendered.command(), "staging us");
+        assert_eq!(rendered.bindings[0].1, "staging");
+        assert_eq!(rendered.bindings[1].1, "us");
         // A supplied value wins over the prefill.
         let rendered = template
             .render(&values(&[("env", "prod")]), |_| SecretLookup::Missing)
             .expect("render");
-        assert_eq!(rendered.command(), "prod eu");
+        assert_eq!(rendered.bindings[0].1, "prod");
+        assert_eq!(rendered.bindings[1].1, "eu");
         let error = template
             .render(&values(&[("env", "prod"), ("region", "moon")]), |_| {
                 SecretLookup::Missing
@@ -479,7 +513,7 @@ mod tests {
         let rendered = template
             .render(&values(&[("name", "   ")]), |_| SecretLookup::Missing)
             .expect("render");
-        assert_eq!(rendered.command(), "echo fallback");
+        assert_eq!(rendered.bindings[0].1, "fallback");
     }
 
     #[test]
@@ -499,7 +533,10 @@ mod tests {
             ("echo {{bad name}}", "echo {{bad name}}"),
             ("echo {{a {{b", "echo {{a {{b"),
             ("echo { single }", "echo { single }"),
-            ("echo 日本語 {{city:東京}}", "echo 日本語 東京"),
+            (
+                "echo 日本語 {{city:東京}}",
+                r#"echo 日本語 "${DEV_CONSOLE_ARG_0}""#,
+            ),
         ] {
             let template = Template::parse(source);
             let rendered = template
@@ -546,7 +583,7 @@ mod tests {
             })
             .expect("render");
         assert_eq!(asked, "Registry Token");
-        assert_eq!(rendered.command(), "echo 'synthetic-value-1' && false");
+        assert!(!rendered.command().contains("synthetic-value-1"));
         assert_eq!(rendered.secret_count(), 1);
         assert_eq!(
             rendered.redact("synthetic-value-1\nsynthetic-value-1\n"),
@@ -582,7 +619,7 @@ mod tests {
         let rendered = template
             .render(&BTreeMap::new(), |_| SecretLookup::Found(String::new()))
             .expect("render");
-        assert_eq!(rendered.command(), "echo ");
+        assert!(rendered.bindings[0].1.is_empty());
         assert_eq!(rendered.secret_count(), 0);
         assert_eq!(rendered.redact("nothing"), "nothing");
     }

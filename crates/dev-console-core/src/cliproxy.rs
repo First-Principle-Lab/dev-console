@@ -358,11 +358,6 @@ fn read_codex_auths_in(dir: &Path) -> AppResult<Vec<CodexAuth>> {
             .get("access_token")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        // A disabled file can be re-enabled before its token is refreshed, so it is still listed;
-        // an enabled file without a token has nothing to ask the backend with.
-        if token.is_empty() && !disabled {
-            continue;
-        }
         auths.push(CodexAuth {
             id: name.to_string(),
             access_token: token.to_string(),
@@ -1033,7 +1028,11 @@ fn fetch_account_limits(auth: &CodexAuth) -> AccountLimits {
             proxy: None,
         };
     }
-    let limits = fetch_limits(auth);
+    let limits = if auth.access_token.trim().is_empty() {
+        Err("No access token. Sign in again through CLI Proxy.".to_owned())
+    } else {
+        fetch_limits(auth)
+    };
     let limits_error = limits
         .as_ref()
         .err()
@@ -1341,7 +1340,10 @@ mod tests {
         std::fs::write(dir.path().join("codex-aaa-beta.json.lock"), "").unwrap();
 
         let auths = read_codex_auths_in(dir.path()).unwrap();
-        assert_eq!(auths.len(), 3);
+        assert_eq!(auths.len(), 4);
+        let empty = fetch_account_limits(&auths[3]);
+        assert_eq!(empty.account.id.as_deref(), Some("codex-empty.json"));
+        assert!(empty.limits_error.unwrap().contains("Sign in again"));
         assert_eq!(auths[0].id, "codex-zzz-alpha.json");
         assert_eq!(auths[0].email.as_deref(), Some("alpha@example.com"));
         assert!(!auths[0].disabled);

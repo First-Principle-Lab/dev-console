@@ -414,7 +414,7 @@ fn every_chord_settings_lists_is_one_the_window_answers() {
     library.apply(|state| {
         state.ports_sources = dev_console_desktop::library::ports::Sources {
             list: |_| Ok(Vec::new()),
-            stop: |_, _| Ok(()),
+            stop: |_| Ok(()),
         };
     });
     let mut tx = Tx::default();

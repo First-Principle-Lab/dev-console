@@ -13,8 +13,9 @@ pub enum CliproxyCommand {
 
 /// `dev-console mcp list` and `dev-console mcp sync`. A target is one of the tools the sync
 /// knows; without one, every tool is synced.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub enum McpCommand {
+    Run(String),
     List,
     Sync {
         dry_run: bool,
@@ -71,6 +72,7 @@ Usage:
                                store CLIProxyAPI's management key (read from stdin) in the
                                keyring, so a reset credit also clears the proxy's cooldown
   dev-console cliproxy status  check the management key and the account's reset credits
+  dev-console mcp run <name>   launch an enabled server with its vault bindings
   dev-console mcp list         list the MCP server definitions kept for the agent tools
   dev-console mcp sync [--dry-run] [--target claude|opencode|codex]
                                write the enabled MCP servers into each tool's config; --dry-run
@@ -143,6 +145,7 @@ where
     let rest: Vec<String> = iter.map(|arg| arg.as_ref().to_string()).collect();
     match first.as_str() {
         "list" if rest.is_empty() => Intent::Mcp(McpCommand::List),
+        "run" if rest.len() == 1 => Intent::Mcp(McpCommand::Run(rest[0].clone())),
         "sync" => {
             let mut dry_run = false;
             let mut target = None;

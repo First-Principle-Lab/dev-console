@@ -713,6 +713,16 @@ pub fn run_cliproxy(command: CliproxyCommand) -> AppResult<i32> {
     Ok(if management.is_ok() { 0 } else { 1 })
 }
 
+fn mcp_vault() -> AppResult<dev_console_core::vault::VaultService> {
+    let vault = dev_console_core::vault::VaultService::new(
+        dev_console_core::paths::vault_path()?,
+        dev_console_core::paths::lock_flag_path()?,
+        dev_console_core::vault::Credential::FromKeyring,
+    );
+    vault.bootstrap();
+    Ok(vault)
+}
+
 /// `dev-console mcp list` and `dev-console mcp sync [--dry-run] [--target …]`.
 ///
 /// The list and the dry run read local files only. A real sync opens the vault (when a definition
@@ -722,6 +732,24 @@ pub fn run_mcp(command: McpCommand) -> AppResult<i32> {
     let store = McpStore::default_path()?;
     let servers = store.load()?;
     match command {
+        McpCommand::Run(name) => {
+            use std::os::unix::process::CommandExt;
+            let server = servers
+                .iter()
+                .find(|server| server.name == name && server.enabled)
+                .ok_or_else(|| AppError::Validation("MCP server is missing or disabled".into()))?;
+            mcp::validate(server)?;
+            let vault = mcp_vault()?;
+            let env = mcp::resolved_env(server, &|name| mcp::vault_secret(&vault, name))?;
+            // Preserve the client's stdin/stdout for MCP. Never pass a secret as an argument.
+            let error = std::process::Command::new(&server.command)
+                .args(&server.args)
+                .envs(env)
+                .exec();
+            Err(AppError::Execution(format!(
+                "Could not start MCP server: {error}"
+            )))
+        }
         McpCommand::List => {
             if servers.is_empty() {
                 println!(
@@ -787,12 +815,7 @@ pub fn run_mcp(command: McpCommand) -> AppResult<i32> {
             }
             // Bound secrets are resolved from the same vault the app uses. A locked vault only
             // matters when a definition actually binds one.
-            let vault = dev_console_core::vault::VaultService::new(
-                dev_console_core::paths::vault_path()?,
-                dev_console_core::paths::lock_flag_path()?,
-                dev_console_core::vault::Credential::FromKeyring,
-            );
-            vault.bootstrap();
+            let vault = mcp_vault()?;
             let mut failed = false;
             for target in targets {
                 match mcp::sync(target, &servers, &|name| mcp::vault_secret(&vault, name)) {

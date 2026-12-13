@@ -212,6 +212,12 @@ pub fn scan_proc(proc_root: &Path, known_dirs: &[String]) -> AppResult<Vec<Liste
             let project = cwd
                 .as_deref()
                 .and_then(|cwd| project_for_cwd(cwd, known_dirs));
+            let host = match socket.address.as_str() {
+                "0.0.0.0" => "127.0.0.1".to_owned(),
+                "::" => "[::1]".to_owned(),
+                addr if addr.contains(':') => format!("[{addr}]"),
+                addr => addr.to_owned(),
+            };
             ListeningPort {
                 port: socket.port,
                 address: socket.address,
@@ -220,7 +226,7 @@ pub fn scan_proc(proc_root: &Path, known_dirs: &[String]) -> AppResult<Vec<Liste
                 command_line,
                 cwd,
                 project,
-                url: format!("http://127.0.0.1:{}", socket.port),
+                url: format!("http://{host}:{}", socket.port),
             }
         })
         .collect();
@@ -329,14 +335,56 @@ fn git_root_name(cwd: &Path) -> Option<String> {
     None
 }
 
-/// Stop a process with SIGTERM, or SIGKILL when `force` is set.
-///
-/// PID 1 and this process are refused before `kill` is reached: signalling either is never what the
-/// inspector means, and one of them would take the session (or the inspector) down with it.
-pub fn kill_process(pid: u32, force: bool) -> AppResult<()> {
-    if pid <= 1 {
+/// Pin the process before rechecking the listener. A stale confirmation must never signal
+/// a new process that inherited the PID while the dialog was open.
+pub fn stop_listener(target: &ListeningPort) -> AppResult<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let pid = target.pid.unwrap_or_default();
+    validate_pid(pid)?;
+    // SAFETY: pidfd_open takes two scalars and returns a new descriptor on success.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if raw < 0 {
+        return Err(AppError::Other(format!(
+            "Cannot open PID {pid}: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: this function is the sole owner of the successful pidfd_open result.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+    if !listening_ports(&[])?.iter().any(|port| {
+        port.pid == target.pid
+            && port.port == target.port
+            && port.address == target.address
+            && port.process_name == target.process_name
+            && port.cwd == target.cwd
+    }) {
         return Err(AppError::Validation(
-            "refusing to signal PID 1 or below".into(),
+            "The listener changed. Refresh Ports and try again.".into(),
+        ));
+    }
+    // SAFETY: the descriptor remains open and the optional siginfo is null.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGTERM,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if result < 0 {
+        return Err(AppError::Other(format!(
+            "Could not stop PID {pid}: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_pid(pid: u32) -> AppResult<()> {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return Err(AppError::Validation(
+            "refusing to signal an invalid PID or PID 1".into(),
         ));
     }
     if pid == std::process::id() {
@@ -344,17 +392,7 @@ pub fn kill_process(pid: u32, force: bool) -> AppResult<()> {
             "refusing to signal Dev Console itself".into(),
         ));
     }
-    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-    // SAFETY: `kill` reads only its two scalar arguments and touches no memory of ours.
-    let result = unsafe { libc::kill(pid as libc::pid_t, signal) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(AppError::Other(format!(
-            "could not stop PID {pid}: {}",
-            std::io::Error::last_os_error()
-        )))
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -522,7 +560,7 @@ mod tests {
                 command_line: None,
                 cwd: None,
                 project: None,
-                url: "http://127.0.0.1:9000".into(),
+                url: "http://[::1]:9000".into(),
             }]
         );
     }
@@ -716,17 +754,15 @@ mod tests {
     #[test]
     fn pid_one_and_this_process_are_refused_before_any_signal_is_sent() {
         assert_eq!(
-            kill_process(1, false).unwrap_err().to_string(),
-            "refusing to signal PID 1 or below"
+            validate_pid(1).unwrap_err().to_string(),
+            "refusing to signal an invalid PID or PID 1"
         );
         assert_eq!(
-            kill_process(0, true).unwrap_err().to_string(),
-            "refusing to signal PID 1 or below"
+            validate_pid(0).unwrap_err().to_string(),
+            "refusing to signal an invalid PID or PID 1"
         );
         assert_eq!(
-            kill_process(std::process::id(), false)
-                .unwrap_err()
-                .to_string(),
+            validate_pid(std::process::id()).unwrap_err().to_string(),
             "refusing to signal Dev Console itself"
         );
     }

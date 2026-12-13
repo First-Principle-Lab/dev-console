@@ -482,3 +482,27 @@ fn accounts_can_be_enabled_disabled_and_their_cooldown_cleared() {
     // A successful action re-reads the limits.
     assert!(!stage.state().usage.limits_busy);
 }
+
+#[test]
+fn refresh_keeps_an_account_awaiting_sign_in_beside_healthy_limits() {
+    let profile = Profile::new("usage-token-missing");
+    let mut stage = profile.library();
+    stage.apply(|s| {
+        s.usage_sources = fake_sources();
+        s.usage_sources.limits = || {
+            let mut data = dev_console_ui_tests::usage_fixture();
+            data.accounts[0].limits = None;
+            data.accounts[0].limits_error =
+                Some("No access token. Sign in again through CLI Proxy.".into());
+            data.limits_snapshot()
+        };
+        s.usage.data = Some(dev_console_ui_tests::usage_fixture());
+        s.open_usage();
+        s.usage.metric = 2;
+        s.refresh_limits();
+    });
+    assert!(stage.shows("Sign in again"));
+    assert!(stage.has("usage-toggle-disabled-0"));
+    assert!(stage.has("usage-limit-1-session"));
+    assert!(stage.shows("second@example.com"));
+}

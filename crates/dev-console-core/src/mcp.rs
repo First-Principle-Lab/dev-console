@@ -14,7 +14,7 @@
 //!
 //! A definition never holds a secret value. `env` is for plain values; `secret_env` maps an
 //! environment variable to the *name* of a secret in the Dev Console vault. The value is read
-//! from the unlocked vault at sync time and written straight into the target config, so the
+//! from the unlocked vault when the server starts. The config invokes Dev Console by name so the
 //! stored list and every preview can be shown, logged or backed up safely. Previews always mask
 //! both bound and plain values as [`MASK`].
 //!
@@ -360,25 +360,35 @@ pub fn preview(target: Target, servers: &[McpServer]) -> AppResult<TargetPreview
 pub fn preview_at(target: Target, path: &Path, servers: &[McpServer]) -> AppResult<TargetPreview> {
     let existing = read_optional(path)?;
     let managed: BTreeSet<&str> = servers.iter().map(|server| server.name.as_str()).collect();
-    let enabled: Vec<&McpServer> = servers.iter().filter(|server| server.enabled).collect();
-    let rendered: Vec<Rendered> = enabled
-        .iter()
-        .map(|server| Rendered {
-            name: server.name.clone(),
-            command: server.command.clone(),
-            args: server.args.clone(),
-            // Both plain and bound values are masked: a preview is safe to show and to copy.
-            env: server
+    let mut notes = Vec::new();
+    let mut rendered = Vec::new();
+    for server in servers {
+        validate(server)?;
+        if !server.enabled {
+            notes.push(format!("Remove {} if present.", server.name));
+            continue;
+        }
+        if !server.secret_env.is_empty() {
+            let variables = server
                 .env
                 .keys()
                 .chain(server.secret_env.keys())
-                .map(|key| (key.clone(), MASK.to_string()))
-                .collect(),
-        })
-        .collect();
-    let (block, kept) = match target {
+                .map(|name| format!("{name}={MASK}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            notes.push(format!("{} runtime environment: {variables}", server.name));
+        }
+        let masked = server
+            .env
+            .keys()
+            .map(|key| (key.clone(), MASK.to_string()))
+            .collect();
+        rendered.push(config_entry(server, masked)?);
+    }
+    let (mut block, kept) = match target {
         Target::Claude | Target::OpenCode => {
             let wrapper = wrapper_key(target);
+            merged_json(existing.as_deref(), wrapper, target, &rendered, servers)?;
             let entries: Map<String, Value> = rendered
                 .iter()
                 .map(|item| (item.name.clone(), json_entry(target, item)))
@@ -399,6 +409,7 @@ pub fn preview_at(target: Target, path: &Path, servers: &[McpServer]) -> AppResu
         }
         Target::Codex => {
             let block = render_toml(&rendered);
+            parse_config(existing.as_deref().unwrap_or_default())?;
             let kept = existing
                 .as_deref()
                 .map(|text| kept_toml_names(text, &managed))
@@ -406,6 +417,12 @@ pub fn preview_at(target: Target, path: &Path, servers: &[McpServer]) -> AppResu
             (block, kept)
         }
     };
+    if !notes.is_empty() {
+        if !block.is_empty() {
+            block.push_str("\n\n");
+        }
+        block.push_str(&notes.join("\n"));
+    }
     Ok(TargetPreview {
         target,
         path: path.to_path_buf(),
@@ -429,6 +446,29 @@ pub struct SyncOutcome {
     pub changed: bool,
 }
 
+fn config_entry(server: &McpServer, env: BTreeMap<String, String>) -> AppResult<Rendered> {
+    Ok(if server.secret_env.is_empty() {
+        Rendered {
+            name: server.name.clone(),
+            command: server.command.clone(),
+            args: server.args.clone(),
+            env,
+        }
+    } else {
+        let launcher = std::env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path.is_file())
+            .or_else(|| std::env::current_exe().ok())
+            .ok_or_else(|| AppError::Other("Cannot locate Dev Console".into()))?;
+        Rendered {
+            name: server.name.clone(),
+            command: launcher.to_string_lossy().into_owned(),
+            args: vec!["mcp".into(), "run".into(), server.name.clone()],
+            env: BTreeMap::new(),
+        }
+    })
+}
+
 /// Writes the enabled definitions into `target`'s real config, reading bound secrets through
 /// `lookup`. A missing or locked vault fails before anything is written.
 pub fn sync(
@@ -448,12 +488,11 @@ pub fn sync_at(
 ) -> AppResult<SyncOutcome> {
     let mut resolved = Vec::new();
     for server in servers.iter().filter(|server| server.enabled) {
-        resolved.push(Rendered {
-            name: server.name.clone(),
-            command: server.command.clone(),
-            args: server.args.clone(),
-            env: resolved_env(server, lookup)?,
-        });
+        validate(server)?;
+        // Validate before touching the target. A bound server is always launched through
+        // Dev Console so rotation works without leaving a token in the config or its backup.
+        let env = resolved_env(server, lookup)?;
+        resolved.push(config_entry(server, env)?);
     }
     let managed: BTreeSet<&str> = servers.iter().map(|server| server.name.as_str()).collect();
     let existing = read_optional(path)?;
@@ -495,7 +534,7 @@ pub fn sync_at(
             (text, kept)
         }
         Target::Codex => {
-            let text = merged_toml(existing.as_deref(), &resolved, &managed);
+            let text = merged_toml(existing.as_deref(), &resolved, &managed)?;
             let kept = existing
                 .as_deref()
                 .map(|text| kept_toml_names(text, &managed))
@@ -541,15 +580,20 @@ pub fn sync_at(
 /// is the vault's own error, which callers turn into a sentence.
 pub fn vault_secret(vault: &VaultService, name: &str) -> AppResult<Option<String>> {
     vault.read(|file| {
-        Ok(file
-            .records
-            .iter()
-            .find(|record| record.kind == Kind::Secret && record.name == name)
-            .map(|record| record.value.clone()))
+        let mut matches = file.records.iter().filter(|record| {
+            record.kind == Kind::Secret && record.name.trim().eq_ignore_ascii_case(name.trim())
+        });
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(AppError::Validation(format!(
+                "More than one vault secret is named “{name}”."
+            )));
+        }
+        Ok(first.map(|record| record.value.clone()))
     })
 }
 
-fn resolved_env(
+pub fn resolved_env(
     server: &McpServer,
     lookup: &dyn Fn(&str) -> AppResult<Option<String>>,
 ) -> AppResult<BTreeMap<String, String>> {
@@ -708,6 +752,12 @@ fn merged_json(
         let fresh = json_entry(target, item);
         match map.get_mut(&item.name).and_then(Value::as_object_mut) {
             Some(existing) => {
+                // A removed binding must not survive in a previous config.
+                existing.remove(if target == Target::Claude {
+                    "env"
+                } else {
+                    "environment"
+                });
                 if let Some(keys) = fresh.as_object() {
                     for (key, value) in keys {
                         existing.insert(key.clone(), value.clone());
@@ -754,92 +804,69 @@ fn render_toml(items: &[Rendered]) -> String {
     out.trim_end().to_string()
 }
 
-/// Rewrites the Codex config by splicing text: only the tables this list owns are replaced, so
-/// comments, ordering and every unrelated table stay byte for byte.
-fn merged_toml(existing: Option<&str>, resolved: &[Rendered], managed: &BTreeSet<&str>) -> String {
-    let remaining = existing
-        .map(|text| strip_toml_tables(text, managed))
-        .unwrap_or_default();
-    let block = render_toml(resolved);
-    let mut text = remaining.trim_end().to_string();
-    if !block.is_empty() {
-        if !text.is_empty() {
-            text.push_str("\n\n");
-        }
-        text.push_str(&block);
+fn parse_config(text: &str) -> AppResult<toml_edit::DocumentMut> {
+    // TOML parse diagnostics include the original source line, possibly a credential.
+    let doc = text.parse::<toml_edit::DocumentMut>().map_err(|_| {
+        AppError::Validation("Invalid Codex TOML. Fix the config before syncing.".into())
+    })?;
+    if doc
+        .get("mcp_servers")
+        .is_some_and(|item| !item.is_table_like())
+    {
+        return Err(AppError::Validation(
+            "Codex mcp_servers must be a table.".into(),
+        ));
     }
-    if !text.is_empty() {
-        text.push('\n');
-    }
-    text
+    Ok(doc)
 }
 
-fn strip_toml_tables(text: &str, managed: &BTreeSet<&str>) -> String {
-    let mut out = String::new();
-    let mut skipping = false;
-    for line in text.lines() {
-        if let Some(path) = header_path(line) {
-            skipping = path.first().map(String::as_str) == Some("mcp_servers")
-                && path
-                    .get(1)
-                    .is_some_and(|name| managed.contains(name.as_str()));
-            if skipping {
-                continue;
-            }
+fn merged_toml(
+    existing: Option<&str>,
+    resolved: &[Rendered],
+    managed: &BTreeSet<&str>,
+) -> AppResult<String> {
+    let mut doc = parse_config(existing.unwrap_or_default())?;
+    if doc.get("mcp_servers").is_none() {
+        if resolved.is_empty() {
+            return Ok(existing.unwrap_or_default().to_owned());
         }
-        if !skipping {
-            out.push_str(line);
-            out.push('\n');
+        let mut table = toml_edit::Table::new();
+        table.set_implicit(true);
+        doc["mcp_servers"] = toml_edit::Item::Table(table);
+    }
+    let table = doc["mcp_servers"]
+        .as_table_like_mut()
+        .expect("checked above");
+    for name in managed {
+        if !resolved.iter().any(|item| item.name == *name) {
+            table.remove(name);
         }
     }
-    out
+    if !resolved.is_empty() {
+        let fresh = parse_config(&render_toml(resolved))?;
+        for item in resolved {
+            table.insert(&item.name, fresh["mcp_servers"][&item.name].clone());
+        }
+    }
+    let text = doc.to_string();
+    parse_config(&text)?;
+    Ok(text)
 }
 
 fn kept_toml_names(text: &str, managed: &BTreeSet<&str>) -> Vec<String> {
-    let mut kept = BTreeSet::new();
-    for line in text.lines() {
-        if let Some(path) = header_path(line) {
-            if path.first().map(String::as_str) != Some("mcp_servers") {
-                continue;
-            }
-            if let Some(name) = path.get(1).filter(|name| !managed.contains(name.as_str())) {
-                kept.insert(name.clone());
-            }
-        }
-    }
-    kept.into_iter().collect()
-}
-
-/// The dotted key path of a table header line (`[a.b]` or `[[a.b]]`), quotes respected.
-fn header_path(line: &str) -> Option<Vec<String>> {
-    let trimmed = line.trim();
-    let inner = if let Some(rest) = trimmed.strip_prefix("[[") {
-        rest.strip_suffix("]]")?
-    } else {
-        let rest = trimmed.strip_prefix('[')?;
-        rest.strip_suffix(']')?
+    let Ok(doc) = parse_config(text) else {
+        return Vec::new();
     };
-    let mut parts = Vec::new();
-    let mut part = String::new();
-    let mut quoted = false;
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => quoted = !quoted,
-            '\\' if quoted => {
-                if let Some(next) = chars.next() {
-                    part.push(next);
-                }
-            }
-            '.' if !quoted => {
-                parts.push(part.trim().to_string());
-                part.clear();
-            }
-            _ => part.push(c),
-        }
-    }
-    parts.push(part.trim().to_string());
-    Some(parts)
+    let Some(table) = doc.get("mcp_servers").and_then(|item| item.as_table_like()) else {
+        return Vec::new();
+    };
+    let mut names: Vec<_> = table
+        .iter()
+        .filter(|(name, _)| !managed.contains(name))
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 fn toml_key(key: &str) -> String {
@@ -1130,10 +1157,9 @@ mod tests {
         assert_eq!(text.matches("[mcp_servers.files]").count(), 1);
         // A broken TOML file is not replaced or truncated.
         std::fs::write(&path, "not = [valid").unwrap();
-        let untouched = sync_at(Target::Codex, &path, &[server("files")], &|_| Ok(None)).unwrap();
+        assert!(sync_at(Target::Codex, &path, &[server("files")], &|_| Ok(None)).is_err());
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("not = [valid"));
-        assert_eq!(untouched.synced, ["files"]);
+        assert_eq!(text, "not = [valid");
     }
 
     #[test]
@@ -1159,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn secret_bindings_are_written_at_sync_time_and_masked_in_previews() {
+    fn secret_bindings_use_the_runtime_launcher_and_are_masked_in_previews() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".claude.json");
         let mut bound = server("files");
@@ -1171,7 +1197,21 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.synced, ["files"]);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("synthetic-secret-value"));
+        assert!(!text.contains("synthetic-secret-value"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["mcpServers"]["files"]["args"],
+            json!(["mcp", "run", "files"])
+        );
+        for tool in [Target::OpenCode, Target::Codex] {
+            let file = dir.path().join(tool.id());
+            sync_at(tool, &file, std::slice::from_ref(&bound), &|_| {
+                Ok(Some("synthetic-secret-value".into()))
+            })
+            .unwrap();
+            let synced = std::fs::read_to_string(file).unwrap();
+            assert!(!synced.contains("synthetic-secret-value"));
+            assert!(synced.contains("run"));
+        }
 
         let preview = preview_at(Target::Claude, &path, &[bound.clone()]).unwrap();
         assert!(preview.block.contains(MASK));

@@ -1252,7 +1252,7 @@ fn details_view(
                 ));
             }
             hints = hints.child(
-                text("Filled in when you run this command; secret values are never shown.")
+                text("Run fills in the placeholders. Copy keeps them unchanged.")
                     .font(ts::SM)
                     .color(look.dim)
                     .wrap(),

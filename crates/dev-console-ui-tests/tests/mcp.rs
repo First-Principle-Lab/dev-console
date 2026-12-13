@@ -69,6 +69,7 @@ fn a_server_is_created_saved_and_previewed_with_masked_secrets() {
     let shown = stage.strings().join("\n");
     assert!(shown.contains("••••••"));
     assert!(shown.contains("API_KEY"));
+    assert!(shown.contains("runtime environment"));
     assert!(shown.contains("LOG_LEVEL"));
     assert!(!shown.contains(SYNTHETIC_VALUE));
     assert!(!shown.contains("LOG_LEVEL=info"));
@@ -77,7 +78,7 @@ fn a_server_is_created_saved_and_previewed_with_masked_secrets() {
     assert!(stage.press(&format!("mcp-toggle-{id}")));
     assert!(!stage.state().mcp.as_ref().unwrap().servers[0].enabled);
     assert!(stage.press("mcp-preview"));
-    assert!(stage.shows("Nothing to write: no server is enabled."));
+    assert!(stage.shows("Remove files if present."));
     assert!(stage.press(&format!("mcp-toggle-{id}")));
     assert!(stage.state().mcp.as_ref().unwrap().servers[0].enabled);
 

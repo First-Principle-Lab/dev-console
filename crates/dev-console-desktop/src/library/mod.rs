@@ -106,6 +106,7 @@ pub struct RunParam {
 pub struct RunForm {
     pub params: Vec<RunParam>,
     pub secrets: Vec<RunSecret>,
+    needs_terminal: bool,
 }
 
 impl RunForm {
@@ -124,7 +125,7 @@ impl RunForm {
                 }
             })
             .collect();
-        if let Some(first) = params.first_mut() {
+        if let Some(first) = params.iter_mut().find(|param| param.options.is_empty()) {
             first.value.focused = true;
         }
         let secrets: Vec<RunSecret> = template
@@ -142,7 +143,13 @@ impl RunForm {
         if params.is_empty() && secrets.is_empty() {
             return None;
         }
-        Some(RunForm { params, secrets })
+        let needs_terminal = template.parts().iter().any(|part| matches!(part,
+            dev_console_core::template::Part::Text(text) if dev_console_core::execution::needs_terminal(text)));
+        Some(RunForm {
+            params,
+            secrets,
+            needs_terminal,
+        })
     }
 
     pub fn is_checking(&self) -> bool {
@@ -154,6 +161,9 @@ impl RunForm {
     /// Why a referenced secret cannot be used, in the words the dialog shows. Checking is reported
     /// as the neutral in-progress line rather than as a failure.
     pub fn secret_message(&self) -> Option<String> {
+        if self.needs_terminal && !self.secrets.is_empty() {
+            return Some("Cannot redact vault secrets in an external terminal. Remove sudo or the secret reference.".into());
+        }
         for secret in &self.secrets {
             match secret.check {
                 SecretCheck::Resolved => {}
@@ -1376,6 +1386,13 @@ impl Library {
     /// The frame hook: a status is a toast, so it leaves on its own. A confirmation ("Copied",
     /// "Saved") stays long enough to be read once; anything else stays twice as long.
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        if self.ports.open && !self.dialog_open() {
+            let interval = std::time::Duration::from_secs(5);
+            if !self.ports.busy && self.ports.scanned.is_none_or(|t| t.elapsed() >= interval) {
+                self.refresh_ports();
+            }
+            tx.wake_after(interval);
+        }
         if crate::updater::target().is_some() {
             if self
                 .updates
@@ -1423,6 +1440,8 @@ impl Library {
         if narrow != self.narrow {
             self.narrow = narrow;
             if !narrow
+                && !self.ports.open
+                && !self.usage.open
                 && self.selected_id.is_none()
                 && self.selected_suggestion.is_none()
                 && self.editing.is_none()

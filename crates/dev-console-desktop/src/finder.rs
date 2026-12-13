@@ -145,6 +145,10 @@ impl Finder {
         let id = self.request_id;
         let query = self.query.text.clone();
         let wants_ports = ports::port_query(&query).is_some();
+        // Never let Enter copy a previous listener while the next scan is pending.
+        if !self.port_rows.is_empty() {
+            self.port_rows = ports::search_ports(&self.port_rows, &query);
+        }
         let ports_source = self.ports_source;
         self.loading = true;
         self.error = None;
@@ -253,7 +257,7 @@ impl Finder {
         if let Some(port) = self
             .port_rows
             .iter()
-            .find(|port| port_id(port.port) == entry.id)
+            .find(|port| port_id(port) == entry.id)
             .cloned()
         {
             self.copy_port(port);
@@ -325,6 +329,18 @@ impl Finder {
         let Some(entry) = self.current().filter(|entry| entry.id != UNLOCK_ID) else {
             return;
         };
+        if let Some(port) = self.port_rows.iter().find(|port| port_id(port) == entry.id) {
+            // A listener has no saved record. Show its live Ports row instead.
+            let number = port.port;
+            if let Some(windows) = self.hub.windows() {
+                windows
+                    .library
+                    .update(move |library, _| library.show_port(number));
+                windows.library.open();
+            }
+            self.dismiss();
+            return;
+        }
         match self
             .hub
             .finder
@@ -447,8 +463,13 @@ fn row_key(id: &str) -> String {
     format!("finder-row-{id}")
 }
 
-fn port_id(port: u16) -> String {
-    format!("{PORT_ID_PREFIX}{port}")
+fn port_id(port: &ListeningPort) -> String {
+    format!(
+        "{PORT_ID_PREFIX}{}:{}:{}",
+        port.port,
+        port.address,
+        port.pid.unwrap_or_default()
+    )
 }
 
 /// A live port as a palette row: the port is the name, and the process, project and URL are the
@@ -465,7 +486,7 @@ fn port_result(port: &ListeningPort) -> SearchResult {
     }
     parts.push(port.url.clone());
     SearchResult {
-        id: port_id(port.port),
+        id: port_id(port),
         kind: Kind::Command,
         name: format!(":{}", port.port),
         entry_type: "Port".into(),

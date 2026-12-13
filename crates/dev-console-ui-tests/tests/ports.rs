@@ -53,7 +53,7 @@ fn synthetic_ports() -> Vec<ListeningPort> {
     ]
 }
 
-fn no_stop(_: u32, _: bool) -> AppResult<()> {
+fn no_stop(_: &ListeningPort) -> AppResult<()> {
     panic!("a test that never confirms a stop signalled a process")
 }
 
@@ -209,10 +209,10 @@ fn refresh_re_reads_the_source_and_copy_uses_the_tracked_clipboard() {
 #[test]
 fn stop_names_the_process_pid_and_port_and_only_signals_after_confirmation() {
     static STOPS: AtomicUsize = AtomicUsize::new(0);
-    static LAST: Mutex<Option<(u32, bool)>> = Mutex::new(None);
-    fn stop(pid: u32, force: bool) -> AppResult<()> {
+    static LAST: Mutex<Option<(u32, u16)>> = Mutex::new(None);
+    fn stop(target: &ListeningPort) -> AppResult<()> {
         STOPS.fetch_add(1, Ordering::SeqCst);
-        *LAST.lock().unwrap() = Some((pid, force));
+        *LAST.lock().unwrap() = Some((target.pid.unwrap(), target.port));
         Ok(())
     }
     let profile = Profile::new("ports-stop");
@@ -246,8 +246,8 @@ fn stop_names_the_process_pid_and_port_and_only_signals_after_confirmation() {
     assert_eq!(STOPS.load(Ordering::SeqCst), 1);
     assert_eq!(
         *LAST.lock().unwrap(),
-        Some((4242, false)),
-        "SIGTERM, not SIGKILL"
+        Some((4242, 3000)),
+        "the confirmed listener"
     );
     assert!(
         stage
@@ -340,12 +340,17 @@ fn finder_port_query_lists_live_ports_and_enter_copies_the_url() {
     );
     assert_eq!(rows[0].name, ":3000");
     assert_eq!(rows[0].entry_type, "Port");
-    assert_eq!(finder.state().selected_id.as_deref(), Some("port:3000"));
+    assert_eq!(
+        finder.state().selected_id.as_deref(),
+        Some("port:3000:127.0.0.1:4242")
+    );
     assert!(finder.shows("vite"));
     assert!(finder.shows("web-app"));
     assert!(finder.shows("http://127.0.0.1:3000"));
     assert_eq!(
-        finder.label_of("finder-row-port:3000").as_deref(),
+        finder
+            .label_of("finder-row-port:3000:127.0.0.1:4242")
+            .as_deref(),
         Some(":3000")
     );
 
@@ -390,4 +395,38 @@ fn an_ordinary_finder_query_never_reads_the_port_source() {
     finder.apply(|state| state.query = TextEdit::new(String::new()));
     finder.apply(|state| state.search());
     assert!(finder.state().rows().is_empty());
+}
+
+#[test]
+fn details_filter_the_inspector_and_distinguish_listeners_on_the_same_port() {
+    let profile = Profile::new("port-details");
+    let mut stage = profile.library();
+    stage.apply(|state| {
+        state.ports_sources = Sources {
+            list: synthetic_list,
+            stop: no_stop,
+        };
+        state.show_port(8080);
+    });
+    assert!(stage.has("ports-view"));
+    assert_eq!(stage.state().visible_ports().len(), 1);
+    assert_eq!(stage.text_of("port-number-0").as_deref(), Some("8080"));
+
+    let mut finder = profile.finder();
+    finder.apply(|state| {
+        state.ports_source = || {
+            let first = synthetic_ports().remove(1);
+            let mut other = first.clone();
+            other.address = "::1".into();
+            other.url = "http://[::1]:3000".into();
+            Ok(vec![first, other])
+        }
+    });
+    let _clipboard = clear_clipboard();
+    finder.type_text(":3000");
+    finder.press_key(Key::Down);
+    finder.press_key(Key::Enter);
+    assert_eq!(clipboard_text().as_deref(), Some("http://[::1]:3000"));
+    finder.apply(|state| state.open_details());
+    assert!(finder.state().port_rows.is_empty());
 }

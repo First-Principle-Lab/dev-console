@@ -200,7 +200,7 @@ fn secret_badge(look: &Look, index: usize, secret: &RunSecret) -> El {
 fn param_field(index: usize, param: &super::RunParam, look: &Look, kit: &Kit) -> El {
     if param.options.is_empty() {
         let missing = param.value.text.trim().is_empty() && param.default.is_none();
-        return TextInput::new(&param.value)
+        let input = TextInput::new(&param.value)
             .width(None)
             .label(param.name.clone())
             .placeholder(param.default.clone().unwrap_or_else(|| "Value".to_owned()))
@@ -210,6 +210,17 @@ fn param_field(index: usize, param: &super::RunParam, look: &Look, kit: &Kit) ->
             .on_submit(|state: &mut Library, _| state.confirm_run())
             .build(kit)
             .key(format!("run-param-{}", param.name));
+        return col()
+            .w_full()
+            .gap(4.0)
+            .child(
+                text(param.name.clone())
+                    .key(format!("run-label-{index}"))
+                    .font(ts::SM)
+                    .color(look.muted)
+                    .wrap(),
+            )
+            .child(input);
     }
     let mut choices = row()
         .key(format!("run-param-{}", param.name))
@@ -250,7 +261,11 @@ pub fn run(target: &EntryDetails, form: Option<&RunForm>, look: &Look, kit: &Kit
     let mut body = vec![
         paragraph(
             look,
-            "Output shows here. A command that uses sudo opens your terminal instead.",
+            if form.is_some_and(|form| !form.secrets.is_empty()) {
+                "Only run commands you trust. Exact secret values are masked in captured output."
+            } else {
+                "Output shows here. A command that uses sudo opens your terminal instead."
+            },
         ),
         code_block(
             look,

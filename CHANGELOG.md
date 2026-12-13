@@ -9,9 +9,16 @@ Every release of Dev Console, newest first. Each version matches a GitHub releas
 
 - Run commands with `{{param}}`, `{{param:default}}` and `{{param:one|two}}` placeholders. The Run dialog asks for each parameter, and secret references `{{secret:<name>}}` show whether they resolve, without ever displaying the value. The run is blocked with an inline message when the vault is locked or a named secret is missing, and every resolved secret value is replaced with `[REDACTED]` in the command output.
 - Add a Ports view to the Library, also on Ctrl+4, that lists the local listening TCP ports from `/proc` with their bind address, process, PID and detected project, and lets you open or copy the localhost URL or stop a process after a confirmation that names it.
-- Find live listening ports from the Finder with `:3000` or `port <text>`; Enter copies the localhost URL.
+- Find live listening ports from the Finder with `:3000` or `port <text>`. Enter copies the URL and Ctrl+O opens the matching Ports view.
 - Show every Codex auth file in `~/.cli-proxy-api` on the CLI Proxy Limits tab, disabled accounts included, each with an Active, Cooldown, Disabled or Error badge taken from CLIProxyAPI's own status when its management key is stored. Each account offers **Enable** / **Disable**, and **Clear cooldown** while the proxy reports a cooldown; both re-read the limits afterwards.
 - Add **MCP servers**: one list of definitions in Dev Console with vault secrets bound to environment variables by name and never stored as values. Preview the masked change per tool, then sync the enabled servers into Claude Code, OpenCode and Codex, merging without touching their other settings and keeping a `.bak` of each existing file. `dev-console mcp list` and `dev-console mcp sync [--dry-run] [--target claude|opencode|codex]` do the same from a terminal.
+
+### Fixed
+
+- Keep command inputs out of shell source, label free-text fields, and block vault references in external terminals where output cannot be masked.
+- Refresh open Ports every five seconds, show project details in compact windows, use the correct address for IPv6 listeners, and recheck ownership before stopping a process.
+- Keep accounts awaiting sign-in visible in Limits.
+- Launch vault-bound MCP servers through `dev-console mcp run <name>` so credentials stay out of tool configs. Preview disabled entries before removal and refuse malformed Codex configs.
 
 ## 0.0.17 — 2026-12-13
 

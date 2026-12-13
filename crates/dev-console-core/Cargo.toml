@@ -20,5 +20,5 @@ age = { workspace = true }
 keyring = { workspace = true }
 time = { workspace = true }
 
-[dev-dependencies]
+toml_edit = "0.25"
 tempfile = { workspace = true }

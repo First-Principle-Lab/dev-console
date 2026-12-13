@@ -65,8 +65,17 @@ impl LibraryActions {
             resolved.command = rendered.command().to_owned();
             (resolved, Some(rendered))
         };
+        let bindings = rendered.as_ref().map_or(&[][..], |r| r.bindings.as_slice());
         let result = if execution::needs_terminal(&resolved.command) {
-            execution::execute(&self.state.settings.get().terminal, &resolved, "/bin/sh")?;
+            if rendered.as_ref().is_some_and(|r| r.secret_count() > 0) {
+                return Err(AppError::Validation("Cannot redact vault secrets in an external terminal. Remove sudo or the secret reference.".into()));
+            }
+            execution::execute_terminal_bound(
+                &self.state.settings.get().terminal,
+                &resolved,
+                "/bin/sh",
+                bindings,
+            )?;
             execution::RunResult {
                 mode: "terminal",
                 stdout: String::new(),
@@ -77,7 +86,7 @@ impl LibraryActions {
             }
         } else {
             // Blocking on purpose: the caller runs this off the UI thread.
-            execution::execute_inline(&resolved, "/bin/sh")?
+            execution::execute_bound(&resolved, bindings)?
         };
         let result = match rendered {
             Some(rendered) => redact_result(result, &rendered),
@@ -231,6 +240,27 @@ mod tests {
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                 .collect(),
         })
+    }
+
+    #[test]
+    fn shell_metacharacters_stay_literal_in_all_three_quoting_styles() {
+        let fixture = Fixture::new("run-quoted");
+        let value = r#"it's "quoted" $(printf expanded); *"#;
+        fixture.seed_secret("token", value);
+        fixture.seed_command(
+            "quoted",
+            "Shell",
+            r#"printf '%s\n' {{name}} '{{name}}' "prefix {{name}}" "{{secret:token}}" "#,
+            &[],
+        );
+        let actions = LibraryActions::new(fixture.state.clone(), "9.9.9");
+        let result = run(&actions, "quoted", &[("name", "a'b $(printf expanded); *")]).unwrap();
+        assert_eq!(result.stdout, "a'b $(printf expanded); *\na'b $(printf expanded); *\nprefix a'b $(printf expanded); *\n[REDACTED]\n");
+        fixture.seed_command("unsafe", "Shell", "sudo echo {{secret:token}}", &[]);
+        assert!(run(&actions, "unsafe", &[])
+            .unwrap_err()
+            .to_string()
+            .contains("external terminal"));
     }
 
     #[test]

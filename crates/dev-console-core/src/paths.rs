@@ -64,37 +64,19 @@ pub fn set_file_private(path: &std::path::Path) -> AppResult<()> {
 /// original file, and any temporary file is removed.
 pub fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> AppResult<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or_else(|| AppError::Validation("missing parent directory".into()))?;
     std::fs::create_dir_all(parent).map_err(|e| AppError::Other(e.to_string()))?;
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".into());
-    let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| AppError::Other(e.to_string()))?;
-        file.write_all(bytes)
-            .map_err(|e| AppError::Other(e.to_string()))?;
-        file.flush().map_err(|e| AppError::Other(e.to_string()))?;
-        file.sync_all()
-            .map_err(|e| AppError::Other(e.to_string()))?;
-        set_file_private(&tmp)?;
-        std::fs::rename(&tmp, path).map_err(|e| AppError::Other(e.to_string()))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| AppError::Other(e.to_string()))?;
+    tmp.write_all(bytes)
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|e| AppError::Other(e.to_string()))?;
+    tmp.persist(path)
+        .map_err(|e| AppError::Other(e.error.to_string()))?;
+    Ok(())
 }
 
 pub fn database_path() -> AppResult<PathBuf> {
