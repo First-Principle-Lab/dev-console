@@ -226,7 +226,7 @@ fn stop_names_the_process_pid_and_port_and_only_signals_after_confirmation() {
     assert!(stage.press("open-ports"));
     assert!(stage.press("port-stop-0"));
     assert!(stage.has("port-stop-dialog"));
-    for words in ["vite", "4242", "3000", "SIGTERM"] {
+    for words in ["vite", "4242", "3000", "SIGTERM", "SIGKILL"] {
         assert!(stage.shows(words), "the dialog does not name {words}");
     }
     assert_eq!(STOPS.load(Ordering::SeqCst), 0, "asking kills nothing");

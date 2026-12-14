@@ -24,7 +24,8 @@ use rune_kit::{Kit, TextInput};
 pub struct Sources {
     /// The saved commands' working directories, then every listening port.
     pub list: fn(&[String]) -> AppResult<Vec<ListeningPort>>,
-    /// SIGTERM for the confirmed listener, after verifying ownership.
+    /// SIGTERM to the confirmed listener and the processes it started, then SIGKILL for whatever is
+    /// still running after the grace period. Returns once they are gone.
     pub stop: fn(&ListeningPort) -> AppResult<()>,
 }
 
@@ -181,8 +182,8 @@ impl Library {
         self.ports.pending_stop = None;
     }
 
-    /// Sends SIGTERM to the process the dialog named, then re-reads the ports so the row that exits
-    /// disappears on its own.
+    /// Sends SIGTERM to the process the dialog named and the processes it started, waits for them to
+    /// exit (SIGKILL ends what is left), then re-reads the ports so the row that exits disappears.
     pub fn confirm_stop_port(&mut self) {
         let Some(target) = self.ports.pending_stop.take() else {
             return;
@@ -195,7 +196,7 @@ impl Library {
             move |state, outcome| match outcome {
                 Ok(()) => {
                     state.ports.status = Some(format!(
-                        "Asked {} to stop (port {}).",
+                        "Stopped {} (port {}).",
                         if target.process.is_empty() {
                             "the process"
                         } else {

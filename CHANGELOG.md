@@ -5,6 +5,10 @@ Every release of Dev Console, newest first. Each version matches a GitHub releas
 
 ## Unreleased
 
+### Fixed
+
+- Stop from Ports now ends the whole process tree the listener started, not just the PID in the row, and kills with SIGKILL anything still running after two seconds, so the port cannot come back from a worker or a wrapper the row did not name.
+
 ## 0.0.18 — 2026-12-13
 
 ### Added
