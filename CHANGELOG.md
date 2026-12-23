@@ -5,6 +5,8 @@ Every release of Dev Console, newest first. Each version matches a GitHub releas
 
 ## Unreleased
 
+## 0.0.19 — 2026-12-24
+
 ### Changed
 
 - Search in the Finder no longer re-reads the whole library, or looks up every command's project folder on disk, on each keystroke. It searches an index in memory that is rebuilt only when the saved commands change, including from the command line. Results and their order are the same. Secret names are still read from the vault for every search and never kept, so locking hides them at once.
