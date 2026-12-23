@@ -328,6 +328,25 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_between_two_searches_takes_the_secrets_and_leaves_the_commands() {
+        let fixture = Fixture::new("lock-search");
+        fixture.seed_command("deploy-app", "Shell", "make deploy", &[]);
+        fixture.seed_secret("deploy-token", "synthetic-value");
+        let actions = FinderActions::new(fixture.state.clone(), "9.9.9");
+        let names = || -> Vec<String> {
+            let response = actions.search_entries(SearchRequest {
+                query: "deploy".into(),
+                request_id: 1,
+                limit: None,
+            });
+            response.results.into_iter().map(|row| row.name).collect()
+        };
+        assert_eq!(names(), ["deploy-app", "deploy-token"]);
+        actions.lock_vault(&mut Effects::default()).expect("lock");
+        assert_eq!(names(), ["deploy-app"], "the kept index holds no secrets");
+    }
+
+    #[test]
     fn unlocking_reports_the_state_and_never_returns_stale_metadata() {
         let fixture = Fixture::new("unlock");
         let actions = FinderActions::new(fixture.state.clone(), "9.9.9");

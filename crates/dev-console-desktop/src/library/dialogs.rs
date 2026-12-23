@@ -524,7 +524,7 @@ pub fn stop_port(target: &super::ports::PendingStop, look: &Look) -> El {
         vec![paragraph(
             look,
             &format!(
-                "{process} is listening on port {}. It receives SIGTERM, so it can save its work before exiting. Unsaved work is lost if it does not shut down cleanly.",
+                "{process} is listening on port {}. It and every process it started receive SIGTERM, so they can save their work before exiting. Anything still running after 2 seconds is killed with SIGKILL, and unsaved work is lost.",
                 target.port
             ),
         )],

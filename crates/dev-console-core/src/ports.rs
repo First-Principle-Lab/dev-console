@@ -335,6 +335,9 @@ fn git_root_name(cwd: &Path) -> Option<String> {
     None
 }
 
+/// How long the stopped processes have to exit after SIGTERM before SIGKILL ends them.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Pin the process before rechecking the listener. A stale confirmation must never signal
 /// a new process that inherited the PID while the dialog was open.
 pub fn stop_listener(target: &ListeningPort) -> AppResult<()> {
@@ -362,6 +365,13 @@ pub fn stop_listener(target: &ListeningPort) -> AppResult<()> {
             "The listener changed. Refresh Ports and try again.".into(),
         ));
     }
+    // The listener and its own tree are read before the first signal: a worker that exits at once
+    // hands its children to init, and they would no longer be reachable from the row's PID.
+    let proc_root = Path::new("/proc");
+    let targets = stop_targets(proc_root, pid);
+    for target in targets.iter().filter(|target| **target != pid) {
+        validate_pid(*target)?;
+    }
     // SAFETY: the descriptor remains open and the optional siginfo is null.
     let result = unsafe {
         libc::syscall(
@@ -378,7 +388,92 @@ pub fn stop_listener(target: &ListeningPort) -> AppResult<()> {
             std::io::Error::last_os_error()
         )));
     }
+
+    // A worker under a launcher (`uv run`, `npm run dev`) owns the socket and its children inherit
+    // it, so the row would come back while any of them is left listening.
+    for target in targets.iter().filter(|target| **target != pid) {
+        signal(*target, libc::SIGTERM);
+    }
+
+    // SIGTERM is a request. Nothing this stop named may still be listening when it returns.
+    let deadline = std::time::Instant::now() + STOP_GRACE;
+    while std::time::Instant::now() < deadline && targets.iter().any(|pid| running(proc_root, *pid))
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for survivor in targets.iter().filter(|pid| running(proc_root, **pid)) {
+        signal(*survivor, libc::SIGKILL);
+    }
     Ok(())
+}
+
+/// The process a stop ends and every process it started, from the parent links in `/proc` now.
+///
+/// A listener is often a worker under a launcher, and a worker's own children inherit its socket.
+/// Stopping only the row's PID leaves those alive, and the launcher can then serve the port again
+/// so the row looks like it came back. The listener's parent is deliberately not included: that is
+/// the shell the reader is typing in.
+pub fn stop_targets(proc_root: &Path, pid: u32) -> Vec<u32> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return vec![pid];
+    };
+    for entry in entries.flatten() {
+        let Some(child) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some(parent) = parent_pid(proc_root, child) {
+            children.entry(parent).or_default().push(child);
+        }
+    }
+    let mut targets = vec![pid];
+    let mut seen: std::collections::HashSet<u32> = [pid].into_iter().collect();
+    let mut next = 0;
+    while next < targets.len() {
+        if let Some(kids) = children.get(&targets[next]) {
+            for kid in kids {
+                if seen.insert(*kid) {
+                    targets.push(*kid);
+                }
+            }
+        }
+        next += 1;
+    }
+    targets
+}
+
+/// The parent PID from `/proc/<pid>/stat`, whose second field is the executable name in parentheses.
+fn parent_pid(proc_root: &Path, pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// Whether the process is still running. A zombie has exited and only its exit status is left, so
+/// it counts as gone.
+fn running(proc_root: &Path, pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")) else {
+        return false;
+    };
+    stat.rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_whitespace().next())
+        .is_some_and(|state| state != "Z")
+}
+
+/// Send one signal, ignoring the processes that exited on their own while the tree was stopped.
+fn signal(pid: u32, signal: libc::c_int) {
+    // SAFETY: kill takes plain scalars; a process that is already gone is the expected race here.
+    unsafe {
+        libc::kill(pid as libc::c_int, signal);
+    }
 }
 
 fn validate_pid(pid: u32) -> AppResult<()> {
@@ -765,5 +860,58 @@ mod tests {
             validate_pid(std::process::id()).unwrap_err().to_string(),
             "refusing to signal Dev Console itself"
         );
+    }
+
+    /// `/proc/<pid>/stat` up to the fields this module reads. The name sits in parentheses and may
+    /// itself contain spaces, which is why the parser splits on the last one.
+    fn stat(pid: u32, comm: &str, state: &str, ppid: u32, pgrp: u32) -> String {
+        format!("{pid} ({comm}) {state} {ppid} {pgrp} {pgrp} 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 0")
+    }
+
+    #[test]
+    fn a_stop_takes_every_process_the_listener_started_and_not_its_neighbours() {
+        let root = tempfile::tempdir().expect("proc root");
+        let write_stat = |pid: u32, comm: &str, ppid: u32, pgrp: u32| {
+            write(
+                &root.path().join(pid.to_string()).join("stat"),
+                &stat(pid, comm, "S", ppid, pgrp),
+            )
+        };
+        write_stat(1, "init", 0, 1);
+        write_stat(10, "uv", 1, 10); // the launcher: the reader's own job, never signalled
+        write_stat(42, "python (worker)", 10, 42); // the listener in the row
+        write_stat(43, "worker", 42, 42); // a child that inherited the socket
+        write_stat(44, "grandchild", 43, 42);
+        write_stat(11, "ngrok", 10, 10); // a sibling in the same job, not this process's tree
+
+        let mut targets = stop_targets(root.path(), 42);
+        targets.sort_unstable();
+        assert_eq!(
+            targets,
+            [42, 43, 44],
+            "the row's process and what it started, without the launcher or its neighbours"
+        );
+    }
+
+    #[test]
+    fn a_stop_without_children_is_the_listener_and_an_unreadable_root_changes_nothing() {
+        let root = tempfile::tempdir().expect("proc root");
+        write(&root.path().join("42/stat"), &stat(42, "node", "S", 1, 42));
+        assert_eq!(stop_targets(root.path(), 42), [42]);
+        assert_eq!(
+            stop_targets(&root.path().join("missing"), 42),
+            [42],
+            "a stop still names the row's own process"
+        );
+    }
+
+    #[test]
+    fn a_zombie_has_exited_and_a_running_process_has_not() {
+        let root = tempfile::tempdir().expect("proc root");
+        write(&root.path().join("42/stat"), &stat(42, "node", "S", 1, 42));
+        write(&root.path().join("43/stat"), &stat(43, "node", "Z", 1, 42));
+        assert!(running(root.path(), 42));
+        assert!(!running(root.path(), 43), "a zombie only keeps its status");
+        assert!(!running(root.path(), 44), "no entry means no process");
     }
 }

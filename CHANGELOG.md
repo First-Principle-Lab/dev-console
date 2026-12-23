@@ -5,6 +5,17 @@ Every release of Dev Console, newest first. Each version matches a GitHub releas
 
 ## Unreleased
 
+## 0.0.19 — 2026-12-24
+
+### Changed
+
+- Search in the Finder no longer re-reads the whole library, or looks up every command's project folder on disk, on each keystroke. It searches an index in memory that is rebuilt only when the saved commands change, including from the command line. Results and their order are the same. Secret names are still read from the vault for every search and never kept, so locking hides them at once.
+- List the Library faster: a folder shared by many commands is looked up on disk once instead of once per command.
+
+### Fixed
+
+- Stop from Ports now ends the whole process tree the listener started, not just the PID in the row, and kills with SIGKILL anything still running after two seconds, so the port cannot come back from a worker or a wrapper the row did not name.
+
 ## 0.0.18 — 2026-12-13
 
 ### Added
