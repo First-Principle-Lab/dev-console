@@ -19,6 +19,7 @@ uuid = { workspace = true }
 age = { workspace = true }
 keyring = { workspace = true }
 time = { workspace = true }
+memchr = "2"
 
 toml_edit = "0.25"
 tempfile = { workspace = true }

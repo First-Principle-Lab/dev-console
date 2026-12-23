@@ -32,6 +32,7 @@ use crate::models::{
     AppStateInfo, CopyRequest, CopyResult, EntriesChanged, EntryDetails, EntryMeta, EntryRecord,
     Kind, ListRequest, SavedEntry, SearchRequest, SearchResponse, VaultState,
 };
+use crate::search::SearchIndex;
 use crate::state::AppState;
 use crate::{auth, clipboard, search};
 
@@ -230,15 +231,19 @@ pub(crate) fn app_state_info(state: &AppState, version: &str) -> AppStateInfo {
     }
 }
 
+/// Metadata only. The commands come from an index the repository keeps; the secrets are read from the
+/// vault every time, so a locked vault contributes nothing at all and leaves nothing behind.
 pub(crate) fn search_entries(state: &AppState, request: SearchRequest) -> SearchResponse {
-    let entries = state.searchable_metadata(None);
+    let limit = request.limit.unwrap_or(search::DEFAULT_LIMIT);
+    let secrets = SearchIndex::new(state.vault.list_secrets().unwrap_or_default());
     let context = state.active_finder_context();
-    let results = search::rank_in_context(
-        &entries,
-        &request.query,
-        request.limit.unwrap_or(search::DEFAULT_LIMIT),
-        context.as_ref(),
-    );
+    let results = state
+        .repo
+        .with_search_index(|commands| {
+            commands.set_context(context.as_ref());
+            search::search(&[commands, &secrets], &request.query, limit)
+        })
+        .unwrap_or_else(|_| search::search(&[&secrets], &request.query, limit));
     SearchResponse {
         request_id: request.request_id,
         vault_generation: state.vault.generation(),

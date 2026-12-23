@@ -1104,6 +1104,7 @@ dependencies = [
  "age",
  "keyring",
  "libc",
+ "memchr",
  "rusqlite",
  "serde",
  "serde_json",

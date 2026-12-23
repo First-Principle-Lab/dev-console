@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,10 +7,13 @@ use rusqlite::{params, Connection, OptionalExtension};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::context::FinderContext;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     EntryDraft, EntryMeta, EntryRecord, ExtraField, FieldDisplay, Kind, SavedEntry,
 };
+use crate::project_history::project_for_directory;
+use crate::search::SearchIndex;
 
 const SCHEMA_VERSION: i64 = 3;
 
@@ -22,7 +25,13 @@ pub const MAX_FIELDS: usize = 64;
 
 pub struct Repository {
     conn: Mutex<Connection>,
+    /// Kept between searches, with the version of the database it was read at.
+    search_index: Mutex<Option<(DataVersion, SearchIndex)>>,
 }
+
+/// Moves whenever the database does: SQLite's count of commits by other connections, and the rows
+/// this one has changed.
+type DataVersion = (i64, u64);
 
 pub fn now_rfc3339() -> String {
     OffsetDateTime::from(SystemTime::now())
@@ -60,6 +69,7 @@ impl Repository {
         crate::paths::set_file_private(path)?;
         let repo = Repository {
             conn: Mutex::new(conn),
+            search_index: Mutex::new(None),
         };
         repo.migrate()?;
         Ok(repo)
@@ -70,6 +80,7 @@ impl Repository {
         let conn = Connection::open_in_memory().map_err(AppError::storage)?;
         let repo = Repository {
             conn: Mutex::new(conn),
+            search_index: Mutex::new(None),
         };
         repo.migrate()?;
         Ok(repo)
@@ -175,14 +186,47 @@ impl Repository {
                  ORDER BY e.pinned DESC, e.name COLLATE NOCASE ASC",
             )
             .map_err(AppError::storage)?;
+        // Finding a folder's project walks the disk, and many commands share a folder.
+        let mut projects = HashMap::new();
         let rows = stmt
-            .query_map(params![filter, pattern], row_to_meta)
+            .query_map(params![filter, pattern], |row| {
+                row_to_meta(row, &mut projects)
+            })
             .map_err(AppError::storage)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row.map_err(AppError::storage)?);
         }
         Ok(out)
+    }
+
+    /// Runs `search` over an index of every command. Reading the table and preparing it is most of
+    /// what a search costs, so that only happens again once the database has changed, whichever
+    /// process changed it.
+    ///
+    /// Commands only: a secret's metadata must not outlive the unlocked vault it came from.
+    pub fn with_search_index<T>(&self, search: impl FnOnce(&mut SearchIndex) -> T) -> AppResult<T> {
+        let mut kept = self
+            .search_index
+            .lock()
+            .expect("search index lock poisoned");
+        // Read before the rows are: a change in between leaves an old version beside new rows, and
+        // the next search reads them once more.
+        let version = self.data_version()?;
+        let index = match kept.take() {
+            Some((at, index)) if at == version => index,
+            _ => SearchIndex::new(self.list_commands("")?),
+        };
+        Ok(search(&mut kept.insert((version, index)).1))
+    }
+
+    fn data_version(&self) -> AppResult<DataVersion> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let others = conn
+            .prepare_cached("PRAGMA data_version")
+            .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
+            .map_err(AppError::storage)?;
+        Ok((others, conn.total_changes()))
     }
 
     pub fn all_command_records(&self) -> AppResult<Vec<(EntryRecord, i64, Option<String>)>> {
@@ -612,8 +656,22 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<EntryRecord> {
     })
 }
 
-fn row_to_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<EntryMeta> {
+/// `projects` holds what [`project_for_directory`] answered for the folders of earlier rows.
+fn row_to_meta(
+    row: &rusqlite::Row<'_>,
+    projects: &mut HashMap<String, Option<FinderContext>>,
+) -> rusqlite::Result<EntryMeta> {
     let tags: String = row.get(4)?;
+    // 11th column of list_commands; project ranking needs it and it is never secret material.
+    let working_directory: String = row.get(10)?;
+    let project = match projects.get(&working_directory) {
+        Some(known) => known.clone(),
+        None => {
+            let found = project_for_directory(&working_directory);
+            projects.insert(working_directory.clone(), found.clone());
+            found
+        }
+    };
     Ok(EntryMeta {
         id: row.get(0)?,
         kind: Kind::Command,
@@ -626,9 +684,8 @@ fn row_to_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<EntryMeta> {
         updated_at: row.get(7)?,
         usage_count: row.get(8)?,
         last_used_at: row.get(9)?,
-        // 11th column of list_commands; project ranking needs it and it is never secret material.
-        working_directory: row.get(10)?,
-        project: crate::project_history::project_for_directory(&row.get::<_, String>(10)?),
+        working_directory,
+        project,
     })
 }
 
@@ -772,6 +829,53 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    /// Every indexed name and use count, and whether this search had to read the table again.
+    fn indexed(repo: &Repository) -> (Vec<(String, i64)>, bool) {
+        let kept = repo.search_index.lock().unwrap().as_ref().map(|it| it.0);
+        let rows = repo
+            .with_search_index(|index| crate::search::search(&[index], "", 50))
+            .expect("search")
+            .into_iter()
+            .map(|row| (row.name, row.usage_count))
+            .collect();
+        let now = repo.search_index.lock().unwrap().as_ref().map(|it| it.0);
+        (rows, kept != now)
+    }
+
+    #[test]
+    fn the_search_index_is_rebuilt_exactly_when_the_commands_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("commands.sqlite3");
+        let repo = Repository::open(&file).expect("open");
+        assert_eq!(indexed(&repo), (vec![], true));
+        assert_eq!(indexed(&repo), (vec![], false), "nothing changed");
+
+        let saved = repo.save_command(&mut draft("one")).expect("save");
+        assert_eq!(indexed(&repo), (vec![("one".into(), 0)], true));
+        assert_eq!(indexed(&repo), (vec![("one".into(), 0)], false));
+
+        repo.record_usage(&saved.id).expect("use");
+        assert_eq!(indexed(&repo), (vec![("one".into(), 1)], true));
+
+        let mut renamed = draft("renamed");
+        renamed.id = Some(saved.id.clone());
+        renamed.expected_revision = saved.revision;
+        repo.save_command(&mut renamed).expect("rename");
+        assert_eq!(indexed(&repo), (vec![("renamed".into(), 1)], true));
+
+        // Another process, such as the command line importing into a running app's library.
+        let other = Repository::open(&file).expect("second connection");
+        other.save_command(&mut draft("theirs")).expect("save");
+        let both = vec![("renamed".into(), 1), ("theirs".into(), 0)];
+        assert_eq!(indexed(&repo), (both.clone(), true));
+        assert_eq!(indexed(&repo), (both, false));
+
+        repo.delete_command(&saved.id, 0).expect("delete");
+        assert_eq!(indexed(&repo), (vec![("theirs".into(), 0)], true));
+        repo.replace_all_commands(&[]).expect("empty");
+        assert_eq!(indexed(&repo), (vec![], true));
     }
 
     #[test]
